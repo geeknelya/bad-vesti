@@ -903,6 +903,8 @@ ${previousPredictions}
 
 const NAME_CALL = /^(?:[!.,\s]*)(?:б[эе]д(?:[\s-]+вести)?|bad(?:[\s-]+vesti)?)(?=$|[\s,!?：:—.])/iu;
 const AUTO_INTERVAL = 45 * 60 * 1000;
+// Temporary test settings for Хотелки only; still requires AUTO_CHAT_IDS opt-in.
+const AUTO_TEST_CHAT_ID = "-5497814989";
 const autoInFlight = new Set();
 
 async function dialoguePrompt(env, message, text) {
@@ -931,12 +933,14 @@ async function maybeJoinConversation(env, message, text) {
   // Explicit per-group opt-in via environment variable; disabled by default.
   const allowed = String(env.AUTO_CHAT_IDS || "").split(",").map(x => x.trim());
   const id = String(message.chat.id);
-  if (!allowed.includes(id) || text.length < 20 || text.startsWith("/") || Math.random() >= 0.03 || autoInFlight.has(id)) return;
+  const testing = id === AUTO_TEST_CHAT_ID;
+  const interval = testing ? 60 * 1000 : AUTO_INTERVAL;
+  if (!allowed.includes(id) || text.length < (testing ? 5 : 20) || text.startsWith("/") || Math.random() >= (testing ? 0.5 : 0.03) || autoInFlight.has(id)) return;
   autoInFlight.add(id);
   try {
     const key = "auto_chat_last:" + id;
     const last = Number(await env.CHAT_HISTORY.get(key) || 0);
-    if (Date.now() - last < AUTO_INTERVAL) return;
+    if (Date.now() - last < interval) return;
     const recent = (await getChatHistory(env, message.chat.id)).slice(-8);
     if (recent.length < 3) return;
     // Reserve the slot before AI call to limit spending, even on failure.
