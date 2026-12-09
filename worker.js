@@ -136,7 +136,17 @@ async function getBotInfo(env) {
   return botInfoPromise;
 }
 
+function recordMetric(env, type, duration = 0) {
+  try {
+    if (env.VESTI_METRICS) env.VESTI_METRICS.writeDataPoint({
+      indexes: ["bad-vesti"], blobs: [type], doubles: [Math.max(0,Number(duration)||0)]
+    });
+  } catch (_) { console.warn("Metrics write failed"); }
+  console.log("vesti_metric",JSON.stringify({type,duration:Math.max(0,Number(duration)||0)}));
+}
+
 async function sendTelegram(env, chatId, text, replyTo) {
+  try {
   const response = await fetch(
     `${TELEGRAM_API}/bot${env.BOT_TOKEN}/sendMessage`,
     {
@@ -160,7 +170,12 @@ async function sendTelegram(env, chatId, text, replyTo) {
     );
   }
 
-  return data;
+    recordMetric(env,"telegram_sent");
+    return data;
+  } catch (error) {
+    recordMetric(env,"telegram_error");
+    throw error;
+  }
 }
 
 function cleanAIText(text) {
@@ -197,6 +212,8 @@ async function generateWithGemini(
   prompt,
   systemPrompt = SYSTEM_PROMPT
 ) {
+  const started = Date.now();
+  recordMetric(env,"gemini_request");
   let lastError = "Unknown Gemini error";
 
   for (const model of MODELS) {
@@ -244,6 +261,7 @@ async function generateWithGemini(
 
         if (answer) {
           console.log("Gemini success:", model);
+          recordMetric(env,"gemini_success",Date.now()-started);
           return cleanAIText(answer);
         }
 
@@ -278,6 +296,7 @@ async function generateWithGemini(
     }
   }
 
+  recordMetric(env,"gemini_error",Date.now()-started);
   throw new Error(
     `All Gemini models failed: ${lastError}`
   );
@@ -982,8 +1001,63 @@ function isPrivateAdmin(env, from, chat) {
 async function adminMessage(env, chatId, text, menu = true) {
   return diagnosticTelegram(env,"sendMessage",{
     chat_id:chatId,text,
-    ...(menu ? {reply_markup:{inline_keyboard:[[{text:"🛡️ Диагностика",callback_data:"admin:status"}],[{text:"🔄 Обновить отчёт",callback_data:"admin:refresh"}]]}} : {})
+    ...(menu ? {reply_markup:{inline_keyboard:[[{text:"🛡️ Диагностика",callback_data:"admin:status"}],[{text:"🔄 Обновить отчёт",callback_data:"admin:refresh"}],[{text:"📊 Статистика",callback_data:"admin:stats"}]]}} : {})
   });
+}
+
+// Read-only SQL API token, restricted to the owner's Cloudflare account.
+async function getStatistics(env) {
+  if (!env.VESTI_METRICS || !env.ANALYTICS_READ_TOKEN || !/^[a-f0-9]{32}$/i.test(String(env.CF_ACCOUNT_ID || ""))) return null;
+  const day = getMoscowDayKey();
+  // Moscow is UTC+3. Use a fixed start date derived from our own clock, never user SQL.
+  const start = new Date(Date.parse(day+"T00:00:00+03:00")).toISOString().slice(0,19).replace("T"," ");
+  const sql = "SELECT blob1 AS event, SUM(_sample_interval) AS n, SUM(double1 * _sample_interval) AS ms FROM bad_vesti_metrics WHERE timestamp >= toDateTime('"+start+"') AND index1 = 'bad-vesti' GROUP BY blob1";
+  const res = await fetch("https://api.cloudflare.com/client/v4/accounts/"+env.CF_ACCOUNT_ID+"/analytics_engine/sql",{
+    method:"POST",headers:{Authorization:"Bearer "+env.ANALYTICS_READ_TOKEN,"Content-Type":"text/plain"},
+    body:sql,signal:AbortSignal.timeout(8000)
+  });
+  if(!res.ok) throw Error("Analytics query failed: HTTP "+res.status);
+  const data = await res.json();
+  if(!Array.isArray(data.data)) throw Error("Invalid analytics response");
+  return {day,rows:data.data};
+}
+
+function statisticsText(result) {
+  if(!result) return "📊 Статистика\n\nХранилище метрик ещё не подключено. Настройте Analytics Engine и токен чтения.";
+  const counts = Object.create(null), durations = Object.create(null);
+  for(const row of result.rows) {
+    counts[row.event] = Math.max(0,Number(row.n)||0);
+    durations[row.event] = Math.max(0,Number(row.ms)||0);
+  }
+  const n = k=>counts[k]||0;
+  const ok = n("gemini_success"), failed = n("gemini_error"), completed = ok+failed;
+  const fmt = x=>Math.round(x).toLocaleString("ru-RU");
+  return ["📊 BAD VESTI — статистика", "Дата: "+result.day+" (МСК)","",
+    "📥 Входящих текстовых сообщений: "+fmt(n("incoming_text")),
+    "📤 Отправлено сообщений: "+fmt(n("telegram_sent")),
+    "⚠️ Ошибок отправки: "+fmt(n("telegram_error")),
+    "🧠 Запущено генераций Gemini: "+fmt(n("gemini_request")),
+    "✅ Успешных генераций: "+fmt(ok),
+    "❌ Неудачных генераций: "+fmt(failed),
+    "📈 Успешность завершённых генераций: "+(completed?(100*ok/completed).toFixed(1)+"%":"нет данных"),
+    "⏱ Среднее время успешной генерации: "+(ok?(durations.gemini_success/ok/1000).toFixed(2)+" сек.":"нет данных"),
+    "", "Данные с момента подключения метрик; возможны задержка и выборочное измерение. Повторы webhook учитываются отдельно. Админ-отчёты и проверки метаданных Gemini не входят в эти счётчики."
+  ].join("\n");
+}
+
+async function adminStatistics(env, chatId) {
+  // At most one SQL query per minute per isolate; cached result in KV across isolates.
+  const key = "diagnostics:stats_cache";
+  let cached = null;
+  try {cached = await env.CHAT_HISTORY.get(key,"json");} catch (_) {}
+  if(cached && cached.day===getMoscowDayKey() && Date.now()-cached.at<60000) {
+    await adminMessage(env,chatId,cached.text);return;
+  }
+  let text;
+  try {text=statisticsText(await getStatistics(env));}
+  catch (_) {text="📊 Статистика временно недоступна. Проверьте подключение Analytics Engine и права токена чтения.";}
+  try {await env.CHAT_HISTORY.put(key,JSON.stringify({at:Date.now(),day:getMoscowDayKey(),text}),{expirationTtl:120});}catch(_){}
+  await adminMessage(env,chatId,text);
 }
 
 async function adminReport(env, chatId, fresh = false) {
@@ -1139,6 +1213,7 @@ export default {
         await diagnosticTelegram(env,"answerCallbackQuery",{callback_query_id:q.id});
         if (q.data === "admin:status" || q.data === "admin:refresh")
           await adminReport(env,q.message.chat.id,q.data === "admin:refresh");
+        else if(q.data === "admin:stats") await adminStatistics(env,q.message.chat.id);
       } catch (_) {console.error("Admin callback failed");}
       return new Response("OK");
     }
@@ -1153,6 +1228,7 @@ export default {
       return new Response("OK");
     }
 
+    recordMetric(env,"incoming_text");
     const chatId = message.chat.id;
     const text = message.text.trim();
 
