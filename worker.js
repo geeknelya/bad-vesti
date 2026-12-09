@@ -1005,7 +1005,7 @@ export default {
         message.chat.type === "private";
 
       const commandMatch = text.match(
-        /^\/(vesti|goroskop|predskazanie|zodiac)(?:@(\w+))?(?:\s+([\s\S]*))?$/i
+        /^\/(vesti|goroskop|predskazanie|zodiac|chatid)(?:@(\w+))?(?:\s+([\s\S]*))?$/i
       );
 
       let command = null;
@@ -1021,6 +1021,18 @@ export default {
           command = commandMatch[1].toLowerCase();
           argument = commandMatch[3]?.trim() || "";
         }
+      }
+
+      if (commandMatch && commandMatch[1].toLowerCase() === "chatid") {
+        if (command === "chatid") {
+          const chat = message.chat;
+          await sendTelegram(env, chatId,
+            "🆔 Информация о чате\n\nНазвание: " + (chat.title || "Личный чат") +
+            "\nChat ID: " + chatId +
+            "\nТип: " + ({"group":"Групповой чат","supergroup":"Супергруппа","private":"Личный чат"}[chat.type] || chat.type),
+            message.message_id);
+        }
+        return new Response("OK");
       }
 
       const isMention = text.toLowerCase().includes(
