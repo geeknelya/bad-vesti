@@ -136,7 +136,17 @@ async function getBotInfo(env) {
   return botInfoPromise;
 }
 
+function recordMetric(env, type, duration = 0) {
+  try {
+    if (env.VESTI_METRICS) env.VESTI_METRICS.writeDataPoint({
+      indexes: ["bad-vesti"], blobs: [type], doubles: [Math.max(0,Number(duration)||0)]
+    });
+  } catch (_) { console.warn("Metrics write failed"); }
+  console.log("vesti_metric",JSON.stringify({type,duration:Math.max(0,Number(duration)||0)}));
+}
+
 async function sendTelegram(env, chatId, text, replyTo) {
+  try {
   const response = await fetch(
     `${TELEGRAM_API}/bot${env.BOT_TOKEN}/sendMessage`,
     {
@@ -160,7 +170,12 @@ async function sendTelegram(env, chatId, text, replyTo) {
     );
   }
 
-  return data;
+    recordMetric(env,"telegram_sent");
+    return data;
+  } catch (error) {
+    recordMetric(env,"telegram_error");
+    throw error;
+  }
 }
 
 function cleanAIText(text) {
@@ -197,6 +212,8 @@ async function generateWithGemini(
   prompt,
   systemPrompt = SYSTEM_PROMPT
 ) {
+  const started = Date.now();
+  recordMetric(env,"gemini_request");
   let lastError = "Unknown Gemini error";
 
   for (const model of MODELS) {
@@ -244,6 +261,7 @@ async function generateWithGemini(
 
         if (answer) {
           console.log("Gemini success:", model);
+          recordMetric(env,"gemini_success",Date.now()-started);
           return cleanAIText(answer);
         }
 
@@ -278,6 +296,7 @@ async function generateWithGemini(
     }
   }
 
+  recordMetric(env,"gemini_error",Date.now()-started);
   throw new Error(
     `All Gemini models failed: ${lastError}`
   );
@@ -969,10 +988,188 @@ async function maybeJoinConversation(env, message, text) {
   finally { autoInFlight.delete(id); }
 }
 
+const HEALTH_CRON = "*/15 * * * *";
+const EXPECTED_WEBHOOK = "https://bad-vesti.gudkovm393.workers.dev";
+const HEALTH_KEY = "diagnostics:last";
+// Admin access is fail-closed until both identity and authenticated webhook are configured.
+function isPrivateAdmin(env, from, chat) {
+  const id = String(env.ADMIN_USER_ID || "").trim();
+  return /^\d+$/.test(id) && !!env.WEBHOOK_SECRET && chat?.type === "private" &&
+    String(from?.id) === id && String(chat?.id) === id;
+}
+
+async function adminMessage(env, chatId, text, menu = true) {
+  return diagnosticTelegram(env,"sendMessage",{
+    chat_id:chatId,text,
+    ...(menu ? {reply_markup:{inline_keyboard:[[{text:"🛡️ Диагностика",callback_data:"admin:status"}],[{text:"🔄 Обновить отчёт",callback_data:"admin:refresh"}],[{text:"📊 Статистика",callback_data:"admin:stats"}]]}} : {})
+  });
+}
+
+// Read-only SQL API token, restricted to the owner's Cloudflare account.
+async function getStatistics(env) {
+  if (!env.VESTI_METRICS || !env.ANALYTICS_READ_TOKEN || !/^[a-f0-9]{32}$/i.test(String(env.CF_ACCOUNT_ID || ""))) return null;
+  const day = getMoscowDayKey();
+  // Moscow is UTC+3. Use a fixed start date derived from our own clock, never user SQL.
+  const start = new Date(Date.parse(day+"T00:00:00+03:00")).toISOString().slice(0,19).replace("T"," ");
+  const sql = "SELECT blob1 AS event, SUM(_sample_interval) AS n, SUM(double1 * _sample_interval) AS ms FROM bad_vesti_metrics WHERE timestamp >= toDateTime('"+start+"') AND index1 = 'bad-vesti' GROUP BY blob1";
+  const res = await fetch("https://api.cloudflare.com/client/v4/accounts/"+env.CF_ACCOUNT_ID+"/analytics_engine/sql",{
+    method:"POST",headers:{Authorization:"Bearer "+env.ANALYTICS_READ_TOKEN,"Content-Type":"text/plain"},
+    body:sql,signal:AbortSignal.timeout(8000)
+  });
+  if(!res.ok) throw Error("Analytics query failed: HTTP "+res.status);
+  const data = await res.json();
+  if(!Array.isArray(data.data)) throw Error("Invalid analytics response");
+  return {day,rows:data.data};
+}
+
+function statisticsText(result) {
+  if(!result) return "📊 Статистика\n\nХранилище метрик ещё не подключено. Настройте Analytics Engine и токен чтения.";
+  const counts = Object.create(null), durations = Object.create(null);
+  for(const row of result.rows) {
+    counts[row.event] = Math.max(0,Number(row.n)||0);
+    durations[row.event] = Math.max(0,Number(row.ms)||0);
+  }
+  const n = k=>counts[k]||0;
+  const ok = n("gemini_success"), failed = n("gemini_error"), completed = ok+failed;
+  const fmt = x=>Math.round(x).toLocaleString("ru-RU");
+  return ["📊 BAD VESTI — статистика", "Дата: "+result.day+" (МСК)","",
+    "📥 Входящих текстовых сообщений: "+fmt(n("incoming_text")),
+    "📤 Отправлено сообщений: "+fmt(n("telegram_sent")),
+    "⚠️ Ошибок отправки: "+fmt(n("telegram_error")),
+    "🧠 Запущено генераций Gemini: "+fmt(n("gemini_request")),
+    "✅ Успешных генераций: "+fmt(ok),
+    "❌ Неудачных генераций: "+fmt(failed),
+    "📈 Успешность завершённых генераций: "+(completed?(100*ok/completed).toFixed(1)+"%":"нет данных"),
+    "⏱ Среднее время успешной генерации: "+(ok?(durations.gemini_success/ok/1000).toFixed(2)+" сек.":"нет данных"),
+    "", "Данные с момента подключения метрик; возможны задержка и выборочное измерение. Повторы webhook учитываются отдельно. Админ-отчёты и проверки метаданных Gemini не входят в эти счётчики."
+  ].join("\n");
+}
+
+async function adminStatistics(env, chatId) {
+  // At most one SQL query per minute per isolate; cached result in KV across isolates.
+  const key = "diagnostics:stats_cache";
+  let cached = null;
+  try {cached = await env.CHAT_HISTORY.get(key,"json");} catch (_) {}
+  if(cached && cached.day===getMoscowDayKey() && Date.now()-cached.at<60000) {
+    await adminMessage(env,chatId,cached.text);return;
+  }
+  let text;
+  try {text=statisticsText(await getStatistics(env));}
+  catch (_) {text="📊 Статистика временно недоступна. Проверьте подключение Analytics Engine и права токена чтения.";}
+  try {await env.CHAT_HISTORY.put(key,JSON.stringify({at:Date.now(),day:getMoscowDayKey(),text}),{expirationTtl:120});}catch(_){}
+  await adminMessage(env,chatId,text);
+}
+
+async function adminReport(env, chatId, fresh = false) {
+  let report = null;
+  try {report = await env.CHAT_HISTORY.get(HEALTH_KEY,"json");} catch (_) {}
+  // Bound refresh frequency even for the owner.
+  if (!report || Date.now()-report.at > (fresh ? 60000 : 15*60000)) {
+    report = await checkHealth(env,false);
+    try {
+      await env.CHAT_HISTORY.put(HEALTH_KEY,JSON.stringify({...report,kv:"ok"}),{expirationTtl:172800});
+      report.kv="ok";
+    } catch (_) {report.kv="error";}
+  }
+  await adminMessage(env,chatId,healthText(report));
+}
+
+async function diagnosticTelegram(env, method, body) {
+  const response = await fetch(TELEGRAM_API + "/bot" + env.BOT_TOKEN + "/" + method, {
+    method: "POST", headers: {"Content-Type":"application/json"},
+    body: JSON.stringify(body || {}), signal: AbortSignal.timeout(8000)
+  });
+  const result = await response.json();
+  if (!response.ok || !result.ok) throw Error("Telegram HTTP " + response.status);
+  return result.result;
+}
+
+async function checkHealth(env, allowRepair = false) {
+  const report = {at: Date.now(), telegram:"error", webhook:"unknown", gemini:"unknown", kv:"error", pending:null, repaired:false};
+  const jobs = [
+    (async () => {
+      try {
+        if (!env.BOT_TOKEN) return;
+        await diagnosticTelegram(env,"getMe");
+        report.telegram = "ok";
+        const info = await diagnosticTelegram(env,"getWebhookInfo");
+        report.pending = Number(info.pending_update_count || 0);
+        const expected = EXPECTED_WEBHOOK;
+        report.webhook = info.url === expected ? "ok" : info.url ? "mismatch" : "missing";
+        if (info.last_error_date && Date.now() - info.last_error_date * 1000 < 30 * 60000) report.recentDeliveryError = true;
+        // Never overwrite a nonempty webhook. Repair requires explicit opt-in.
+        if (allowRepair && env.AUTO_REPAIR_WEBHOOK === "true" && report.webhook === "missing" && env.WEBHOOK_SECRET) {
+          await diagnosticTelegram(env,"setWebhook",{url:expected,secret_token:env.WEBHOOK_SECRET,drop_pending_updates:false});
+          const verified = await diagnosticTelegram(env,"getWebhookInfo");
+          report.repaired = verified.url === expected;
+          report.webhook = report.repaired ? "ok" : "error";
+        }
+      } catch (_) { if(report.telegram === "ok") report.webhook = "error"; }
+    })(),
+    (async () => {
+      try {
+        if (!env.GEMINI_API_KEY) {report.gemini="error";return;}
+        const response = await fetch(GEMINI_API + MODELS[0], {
+          headers:{"x-goog-api-key":env.GEMINI_API_KEY},signal:AbortSignal.timeout(8000)
+        });
+        const data = await response.json();
+        report.gemini = response.ok && data.name ? "ok" : "error";
+      } catch (_) {report.gemini="error";}
+    })(),
+    (async () => {
+      try {
+        if (!env.CHAT_HISTORY) return;
+        await env.CHAT_HISTORY.get(HEALTH_KEY);
+        report.kv="read_ok";
+      } catch (_) {}
+    })()
+  ];
+  await Promise.all(jobs);
+  return report;
+}
+
+function healthText(r) {
+  const icon = v => v === "ok" || v === "read_ok" ? "✅" : v === "unknown" ? "⚪" : "⚠️";
+  return ["🛡️ BAD VESTI 2.2 — диагностика",
+    "✅ Worker отвечает",
+    icon(r.telegram)+" Telegram API: "+r.telegram,
+    icon(r.webhook)+" Webhook: "+r.webhook,
+    icon(r.gemini)+" Gemini (доступ к модели): "+r.gemini,
+    icon(r.kv)+" KV: "+r.kv,
+    "Очередь Telegram: "+(r.pending ?? "неизвестно"),
+    r.recentDeliveryError ? "⚠️ Недавняя ошибка доставки Telegram" : "",
+    r.repaired ? "🔧 Webhook восстановлен" : "",
+    "Время проверки: "+new Date(r.at).toLocaleString("ru-RU",{timeZone:"Europe/Moscow"})+" МСК",
+    "Проверка модели не проверяет квоту генерации."
+  ].filter(Boolean).join("\n");
+}
+
+function healthSignature(r) {
+  return [r.telegram,r.webhook,r.gemini,r.kv,r.recentDeliveryError?"delivery":"",r.pending>20?"queue":""].join("|");
+}
+
+async function runHealth(env) {
+  let prev = null;
+  try {prev = await env.CHAT_HISTORY.get(HEALTH_KEY,"json");} catch (_) {}
+  const r = await checkHealth(env,true);
+  try {
+    await env.CHAT_HISTORY.put(HEALTH_KEY, JSON.stringify({...r,kv:"ok"}),{expirationTtl:172800});
+    r.kv="ok";
+  } catch (_) {r.kv="error";}
+  const healthy = r.telegram==="ok" && r.webhook==="ok" && r.gemini==="ok" && r.kv==="ok" && !r.recentDeliveryError && !(r.pending>20);
+  console.log("health",JSON.stringify(r));
+  // Alerts only to explicitly configured destination; default is silent.
+  if (env.HEALTH_ALERT_CHAT_ID && r.telegram==="ok" && (r.repaired || (prev ? healthSignature(prev)!==healthSignature(r) : !healthy))) {
+    try {await sendTelegram(env,env.HEALTH_ALERT_CHAT_ID,(healthy?"🟢 Системы восстановлены или проверены\n":"⚠️ Изменение состояния систем\n")+healthText(r));} catch (_) {console.error("Health alert delivery failed");}
+  }
+}
+
 export default {
   async scheduled(controller, env, ctx) {
     console.log("Cron triggered:", controller.cron);
-    ctx.waitUntil(runDailyVesti(env));
+    if (controller.cron === HEALTH_CRON) ctx.waitUntil(runHealth(env));
+    else if (controller.cron === "0 18 * * *") ctx.waitUntil(runDailyVesti(env));
+    else console.warn("Unknown cron; ignored", controller.cron);
   },
 
   async fetch(request, env) {
@@ -993,6 +1190,8 @@ export default {
       );
     }
 
+    if (env.WEBHOOK_SECRET && request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== env.WEBHOOK_SECRET) return new Response("Forbidden",{status:403});
+
     let update;
 
     try {
@@ -1001,6 +1200,22 @@ export default {
       return new Response("Invalid JSON", {
         status: 400
       });
+    }
+
+    if (update.callback_query) {
+      const q = update.callback_query;
+      if (!String(q.data || "").startsWith("admin:")) return new Response("OK");
+      if (!isPrivateAdmin(env,q.from,q.message?.chat)) {
+        try {await diagnosticTelegram(env,"answerCallbackQuery",{callback_query_id:q.id,text:"Нет доступа"});} catch (_) {}
+        return new Response("OK");
+      }
+      try {
+        await diagnosticTelegram(env,"answerCallbackQuery",{callback_query_id:q.id});
+        if (q.data === "admin:status" || q.data === "admin:refresh")
+          await adminReport(env,q.message.chat.id,q.data === "admin:refresh");
+        else if(q.data === "admin:stats") await adminStatistics(env,q.message.chat.id);
+      } catch (_) {console.error("Admin callback failed");}
+      return new Response("OK");
     }
 
     const message = update.message;
@@ -1013,6 +1228,7 @@ export default {
       return new Response("OK");
     }
 
+    recordMetric(env,"incoming_text");
     const chatId = message.chat.id;
     const text = message.text.trim();
 
@@ -1023,7 +1239,7 @@ export default {
         message.chat.type === "private";
 
       const commandMatch = text.match(
-        /^\/(vesti|goroskop|predskazanie|zodiac|chatid)(?:@(\w+))?(?:\s+([\s\S]*))?$/i
+        /^\/(vesti|goroskop|predskazanie|zodiac|chatid|status|admin)(?:@(\w+))?(?:\s+([\s\S]*))?$/i
       );
 
       let command = null;
@@ -1050,6 +1266,12 @@ export default {
             "\nТип: " + ({"group":"Групповой чат","supergroup":"Супергруппа","private":"Личный чат"}[chat.type] || chat.type),
             message.message_id);
         }
+        return new Response("OK");
+      }
+
+      if (commandMatch && ["admin","status"].includes(commandMatch[1].toLowerCase())) {
+        if (command !== "admin" || !isPrivateAdmin(env,message.from,message.chat)) return new Response("OK");
+        await adminMessage(env,chatId,"🔐 BAD VESTI — панель администратора\n\nВыбери нужный раздел.");
         return new Response("OK");
       }
 
