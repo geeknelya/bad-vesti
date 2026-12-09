@@ -972,7 +972,33 @@ async function maybeJoinConversation(env, message, text) {
 const HEALTH_CRON = "*/15 * * * *";
 const EXPECTED_WEBHOOK = "https://bad-vesti.gudkovm393.workers.dev";
 const HEALTH_KEY = "diagnostics:last";
-const DIAG_CHAT = "-5497814989";
+// Admin access is fail-closed until both identity and authenticated webhook are configured.
+function isPrivateAdmin(env, from, chat) {
+  const id = String(env.ADMIN_USER_ID || "").trim();
+  return /^\d+$/.test(id) && !!env.WEBHOOK_SECRET && chat?.type === "private" &&
+    String(from?.id) === id && String(chat?.id) === id;
+}
+
+async function adminMessage(env, chatId, text, menu = true) {
+  return diagnosticTelegram(env,"sendMessage",{
+    chat_id:chatId,text,
+    ...(menu ? {reply_markup:{inline_keyboard:[[{text:"🛡️ Диагностика",callback_data:"admin:status"}],[{text:"🔄 Обновить отчёт",callback_data:"admin:refresh"}]]}} : {})
+  });
+}
+
+async function adminReport(env, chatId, fresh = false) {
+  let report = null;
+  try {report = await env.CHAT_HISTORY.get(HEALTH_KEY,"json");} catch (_) {}
+  // Bound refresh frequency even for the owner.
+  if (!report || Date.now()-report.at > (fresh ? 60000 : 15*60000)) {
+    report = await checkHealth(env,false);
+    try {
+      await env.CHAT_HISTORY.put(HEALTH_KEY,JSON.stringify({...report,kv:"ok"}),{expirationTtl:172800});
+      report.kv="ok";
+    } catch (_) {report.kv="error";}
+  }
+  await adminMessage(env,chatId,healthText(report));
+}
 
 async function diagnosticTelegram(env, method, body) {
   const response = await fetch(TELEGRAM_API + "/bot" + env.BOT_TOKEN + "/" + method, {
@@ -1102,6 +1128,21 @@ export default {
       });
     }
 
+    if (update.callback_query) {
+      const q = update.callback_query;
+      if (!String(q.data || "").startsWith("admin:")) return new Response("OK");
+      if (!isPrivateAdmin(env,q.from,q.message?.chat)) {
+        try {await diagnosticTelegram(env,"answerCallbackQuery",{callback_query_id:q.id,text:"Нет доступа"});} catch (_) {}
+        return new Response("OK");
+      }
+      try {
+        await diagnosticTelegram(env,"answerCallbackQuery",{callback_query_id:q.id});
+        if (q.data === "admin:status" || q.data === "admin:refresh")
+          await adminReport(env,q.message.chat.id,q.data === "admin:refresh");
+      } catch (_) {console.error("Admin callback failed");}
+      return new Response("OK");
+    }
+
     const message = update.message;
 
     if (
@@ -1122,7 +1163,7 @@ export default {
         message.chat.type === "private";
 
       const commandMatch = text.match(
-        /^\/(vesti|goroskop|predskazanie|zodiac|chatid|status)(?:@(\w+))?(?:\s+([\s\S]*))?$/i
+        /^\/(vesti|goroskop|predskazanie|zodiac|chatid|status|admin)(?:@(\w+))?(?:\s+([\s\S]*))?$/i
       );
 
       let command = null;
@@ -1152,13 +1193,9 @@ export default {
         return new Response("OK");
       }
 
-      if (commandMatch && commandMatch[1].toLowerCase() === "status") {
-        if (command !== "status" || String(chatId) !== DIAG_CHAT) return new Response("OK");
-        // Test group only. Use cached scheduled check where fresh; no AI generation.
-        let report = null;
-        try {report = await env.CHAT_HISTORY.get(HEALTH_KEY,"json");} catch (_) {}
-        if (!report || Date.now()-report.at > 15*60000) report = await checkHealth(env,false);
-        await sendTelegram(env,chatId,healthText(report),message.message_id);
+      if (commandMatch && ["admin","status"].includes(commandMatch[1].toLowerCase())) {
+        if (command !== "admin" || !isPrivateAdmin(env,message.from,message.chat)) return new Response("OK");
+        await adminMessage(env,chatId,"🔐 BAD VESTI — панель администратора\n\nВыбери нужный раздел.");
         return new Response("OK");
       }
 
