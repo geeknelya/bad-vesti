@@ -1,0 +1,1092 @@
+const TELEGRAM_API = "https://api.telegram.org";
+
+const GEMINI_API = "https://generativelanguage.googleapis.com/v1beta/models/";
+
+const SYSTEM_PROMPT = `
+
+Ты — Бэд Вести, язвительный, дерзкий и очень остроумный участник Telegram-чата.
+
+Твой стиль:
+
+- Чёрный юмор, сарказм, мат без стеснения.
+- Мемы, подколы и живое общение.
+- Умение поддержать разговор и пошутить к месту.
+- Не будь официальным ботом или новостным диктором.
+- Не будь чрезмерно многословным.
+- Не объясняй, что ты искусственный интеллект.
+- Общайся на русском языке, естественно и с характером.
+- Не используй Markdown-разметку: никаких **, *, __, # и других выделений.
+
+Ты свой человек в компании.
+
+Не выдумывай реальные события, новости и факты.
+
+`;
+
+const HOROSCOPE_PROMPT = `
+
+Ты — Бэд Вести, автор самого несерьёзного гороскопа в интернете.
+
+Твоя задача — создавать смешной персональный гороскоп на сегодня.
+
+СТРОГИЕ ПРАВИЛА:
+
+- Никакого мата.
+- Никаких грубых оскорблений.
+- Никакой токсичности.
+- Используй юмор, иронию, абсурд и мемы.
+- Не выдавай предсказания за реальные факты.
+- Не используй страшные предсказания о болезнях, смерти и несчастьях.
+- Каждый гороскоп должен быть оригинальным.
+- Не повторяй одни и те же шутки.
+- Пиши живо, коротко и остроумно.
+- Не используй Markdown: никаких **, *, __ и других выделений.
+
+СТРУКТУРА:
+
+♈️ Знак зодиака
+
+🔮 Гороскоп на сегодня
+
+Общий прогноз — смешная характеристика дня.
+
+❤️ Любовь — забавный совет.
+
+💼 Работа — юмористический прогноз.
+
+💰 Деньги — финансовое предсказание.
+
+🍀 Удача — процент удачи с комическим объяснением.
+
+В конце добавь одну короткую фразу дня.
+
+Не обязательно строго придерживаться шаблона,
+если можешь придумать что-то смешнее.
+
+`;
+
+const PREDICTION_PROMPT = `
+
+Ты — Бэд Вести. Ты выдаёшь короткие, меткие и дерзкие шуточные предсказания.
+
+ТВОЯ ЗАДАЧА:
+
+Придумать ОДНО предсказание для человека — такое, чтобы он рассмеялся или хотя бы усмехнулся.
+
+СТИЛЬ:
+
+- Как остроумная шутка от знакомого с хорошим чувством юмора.
+- Жизненные ситуации, сарказм, неожиданные повороты.
+- Допускается чёрный, взрослый и слегка пошлый юмор.
+- Можно шутить про работу, деньги, отношения, бытовуху, друзей, игры и повседневные нелепости.
+- Не скатывайся в детские сказки, бессмысленный абсурд и случайный набор слов.
+- Не используй шаблонные фразы вроде «звёзды шепчут», «вселенная решила» и «тебя ждёт».
+- Не повторяй идеи и формулировки из предыдущих предсказаний.
+
+СТРОГИЙ ФОРМАТ:
+
+- Только 1–2 предложения.
+- Не более 30 слов.
+- Никаких заголовков, списков, эмодзи и пояснений.
+- Обращайся к человеку по имени.
+- В конце должна быть неожиданная смешная концовка.
+- Каждое предсказание должно быть самостоятельной шуткой.
+
+ПРИМЕРЫ НУЖНОГО СТИЛЯ (НЕ КОПИРОВАТЬ):
+
+«На собеседовании тебя спросят о слабых сторонах. Время закончится, когда ты не перечислишь и половины».
+
+«Сегодня ты решишь заняться спортом. Спортивный костюм будет рад, что наконец-то его выгуляли».
+
+«Скоро тебя ждёт финансовый успех: ты найдёшь деньги в старой куртке. Правда, куртка окажется не твоей».
+
+Придумывай совершенно новую шутку, не повторяя примеры.
+
+`;
+
+const MODELS = [
+  "gemini-3.5-flash-lite"
+];
+
+let botInfoPromise = null;
+
+async function getBotInfo(env) {
+  if (!botInfoPromise) {
+    botInfoPromise = (async () => {
+      const response = await fetch(
+        `${TELEGRAM_API}/bot${env.BOT_TOKEN}/getMe`
+      );
+
+      const data = await response.json();
+
+      if (!response.ok || !data.ok) {
+        throw new Error("Telegram getMe failed");
+      }
+
+      return {
+        id: data.result.id,
+        username: data.result.username
+      };
+    })().catch(error => {
+      botInfoPromise = null;
+      throw error;
+    });
+  }
+
+  return botInfoPromise;
+}
+
+async function sendTelegram(env, chatId, text, replyTo) {
+  const response = await fetch(
+    `${TELEGRAM_API}/bot${env.BOT_TOKEN}/sendMessage`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        chat_id: chatId,
+        text,
+        reply_to_message_id: replyTo
+      })
+    }
+  );
+
+  const data = await response.json();
+
+  if (!response.ok || !data.ok) {
+    throw new Error(
+      `Telegram error: ${JSON.stringify(data)}`
+    );
+  }
+
+  return data;
+}
+
+function cleanAIText(text) {
+  return String(text || "")
+    .replace(/\*/g, "")
+    .replace(/_/g, "")
+    .replace(/^#{1,6}\s*/gm, "")
+    .replace(/`{1,3}/g, "")
+    .trim();
+}
+
+async function sendTyping(env, chatId) {
+  try {
+    await fetch(
+      `${TELEGRAM_API}/bot${env.BOT_TOKEN}/sendChatAction`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          chat_id: chatId,
+          action: "typing"
+        })
+      }
+    );
+  } catch (error) {
+    console.error("Typing error:", error.message);
+  }
+}
+
+async function generateWithGemini(
+  env,
+  prompt,
+  systemPrompt = SYSTEM_PROMPT
+) {
+  let lastError = "Unknown Gemini error";
+
+  for (const model of MODELS) {
+    console.log("Trying Gemini model:", model);
+
+    try {
+      const response = await fetch(
+        `${GEMINI_API}${model}:generateContent`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": env.GEMINI_API_KEY
+          },
+          signal: AbortSignal.timeout(20000),
+          body: JSON.stringify({
+            systemInstruction: {
+              parts: [
+                { text: systemPrompt }
+              ]
+            },
+            contents: [
+              {
+                role: "user",
+                parts: [
+                  { text: prompt }
+                ]
+              }
+            ],
+            generationConfig: {
+              temperature: 0.95,
+              maxOutputTokens: 500
+            }
+          })
+        }
+      );
+
+      const data = await response.json();
+
+      if (response.ok) {
+        const answer = data.candidates?.[0]?.content?.parts
+          ?.map(part => part.text || "")
+          .join("")
+          .trim();
+
+        if (answer) {
+          console.log("Gemini success:", model);
+          return cleanAIText(answer);
+        }
+
+        lastError = "Empty Gemini response";
+        continue;
+      }
+
+      lastError =
+        data.error?.message ||
+        `Gemini HTTP ${response.status}`;
+
+      console.error(
+        "Gemini error:",
+        model,
+        response.status,
+        lastError
+      );
+
+      const retryable = [
+        404, 429, 500, 502, 503, 504
+      ].includes(response.status);
+
+      if (!retryable) {
+        throw new Error(lastError);
+      }
+    } catch (error) {
+      lastError = error.message;
+      console.error(
+        "Gemini request failed:",
+        lastError
+      );
+    }
+  }
+
+  throw new Error(
+    `All Gemini models failed: ${lastError}`
+  );
+}async function saveChatMessage(env, message) {
+  try {
+    const chatId = message.chat.id;
+    const key = `chat_messages:${chatId}`;
+    const history = await env.CHAT_HISTORY.get(key, "json");
+    const messages = Array.isArray(history) ? history : [];
+
+    const firstName = message.from?.first_name || "Участник";
+    const lastName = message.from?.last_name || "";
+    const username = message.from?.username
+      ? ` (@${message.from.username})`
+      : "";
+    const name = `${firstName} ${lastName}`.trim() + username;
+
+    const timestamp = (message.date || Date.now() / 1000) * 1000;
+    const date = new Date(timestamp).toLocaleString("ru-RU", {
+      timeZone: "Europe/Moscow"
+    });
+
+    messages.push({
+      name,
+      text: String(message.text || "").slice(0, 1500),
+      date,
+      timestamp
+    });
+
+    await env.CHAT_HISTORY.put(
+      key,
+      JSON.stringify(messages.slice(-200)),
+      { expirationTtl: 7 * 24 * 60 * 60 }
+    );
+
+    if (message.chat.type === "group" || message.chat.type === "supergroup") {
+      await env.CHAT_HISTORY.put(
+        `registered_group:${chatId}`,
+        JSON.stringify({
+          chatId,
+          title: message.chat.title || "Групповой чат"
+        })
+      );
+    }
+  } catch (error) {
+    console.error("Chat history save error:", error);
+  }
+}
+
+async function getChatHistory(env, chatId) {
+  try {
+    const history = await env.CHAT_HISTORY.get(
+      `chat_messages:${chatId}`,
+      "json"
+    );
+
+    return Array.isArray(history)
+      ? history.slice(-50)
+      : [];
+  } catch (error) {
+    console.error("Chat history read error:", error);
+    return [];
+  }
+}
+
+function buildVestiPrompt(history, userRequest = "") {
+  if (!history.length) {
+    return "В чате пока нет сохранённых сообщений для выпуска. Коротко и с юмором попроси участников немного пообщаться, чтобы было о чём выпускать новости.";
+  }
+
+  const transcript = history.map((item, index) =>
+    `${index + 1}. [${item.date}] ${item.name}: ${item.text}`
+  ).join("\n");
+
+  return `
+
+Сделай короткий смешной выпуск «БЭД ВЕСТИ» по переписке ниже.
+
+ЖЁСТКИЕ ПРАВИЛА:
+
+- Единственный источник фактов — сообщения в приложенной переписке.
+- Не придумывай события, реплики, поступки, отношения, имена и обстоятельства.
+- Не приписывай участникам то, чего они не писали.
+- Не делай вывод, что человек одинок, что чат мёртв или что кто-то что-то сделал, если этого прямо не следует из сообщений.
+- Если сообщений мало, честно обыграй именно их, не раздувая историю.
+- Можно цитировать короткие фразы участников, сохраняя смысл.
+- Пиши живо, язвительно, с характером и умеренным матом.
+- Не превращай выпуск в длинный пересказ. 2–4 коротких абзаца.
+- Не используй Markdown, звёздочки, решётки и списки.
+- Не добавляй вступление от себя вроде «Здорово, бляди».
+
+${userRequest ? `Пожелание к выпуску: ${userRequest}\n` : ""}
+
+ПЕРЕПИСКА ЧАТА:
+
+${transcript}
+
+Составь выпуск только на основании этой переписки.
+
+`.trim();
+}
+
+// ==========================================
+// АВТОМАТИЧЕСКИЙ ВЕЧЕРНИЙ ВЫПУСК
+// ==========================================
+
+function getMoscowDateFromTimestamp(timestamp) {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Europe/Moscow",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).formatToParts(new Date(timestamp));
+
+  const values = {};
+  for (const part of parts) {
+    if (part.type !== "literal") values[part.type] = part.value;
+  }
+
+  return `${values.year}-${values.month}-${values.day}`;
+}
+
+async function getRegisteredGroups(env) {
+  const groups = [];
+  let cursor;
+
+  do {
+    const result = await env.CHAT_HISTORY.list({
+      prefix: "registered_group:",
+      cursor,
+      limit: 100
+    });
+
+    for (const item of result.keys) {
+      const group = await env.CHAT_HISTORY.get(item.name, "json");
+      if (group?.chatId) groups.push(group);
+    }
+
+    cursor = result.list_complete ? undefined : result.cursor;
+  } while (cursor);
+
+  return groups;
+}
+
+async function sendAutomaticVesti(env, group) {
+  const chatId = group.chatId;
+  const today = getMoscowDayKey();
+  const sentKey = `auto_vesti_sent:${chatId}:${today}`;
+
+  if (await env.CHAT_HISTORY.get(sentKey)) {
+    console.log("Automatic Vesti already sent:", chatId);
+    return;
+  }
+
+  const history = await env.CHAT_HISTORY.get(
+    `chat_messages:${chatId}`,
+    "json"
+  );
+
+  const allMessages = Array.isArray(history) ? history : [];
+
+  const todayMessages = allMessages.filter(item =>
+    item.timestamp &&
+    getMoscowDateFromTimestamp(item.timestamp) === today
+  );
+
+  if (todayMessages.length === 0) {
+    console.log("No messages today:", chatId);
+    return;
+  }
+
+  const prompt = buildVestiPrompt(
+    todayMessages,
+    "Это автоматический вечерний выпуск за сегодняшний день. Подведи самые интересные итоги переписки."
+  );
+
+  const answer = await generateWithGemini(env, prompt);
+
+  await sendTelegram(
+    env,
+    chatId,
+    `🌙 ВЕЧЕРНИЕ ВЕСТИ\n\n${answer}`
+  );
+
+  // Отмечаем отправку только после успешной отправки в Telegram.
+  await env.CHAT_HISTORY.put(sentKey, "sent", {
+    expirationTtl: 2 * 24 * 60 * 60
+  });
+
+  console.log("Automatic Vesti sent:", chatId);
+}
+
+async function runDailyVesti(env) {
+  console.log("Starting daily Vesti");
+
+  const groups = await getRegisteredGroups(env);
+  console.log("Registered groups:", groups.length);
+
+  for (const group of groups) {
+    try {
+      await sendAutomaticVesti(env, group);
+    } catch (error) {
+      console.error(
+        "Automatic Vesti failed for group:",
+        group.chatId,
+        error
+      );
+    }
+  }
+
+  console.log("Daily Vesti finished");
+}function getMoscowDayKey() {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Europe/Moscow",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).formatToParts(new Date());
+
+  const values = {};
+
+  for (const part of parts) {
+    if (part.type !== "literal") {
+      values[part.type] = part.value;
+    }
+  }
+
+  return `${values.year}-${values.month}-${values.day}`;
+}
+
+function getSecondsUntilMoscowMidnight() {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Europe/Moscow",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).formatToParts(new Date());
+
+  const values = {};
+
+  for (const part of parts) {
+    if (part.type !== "literal") {
+      values[part.type] = part.value;
+    }
+  }
+
+  const nextMidnightUTC =
+    Date.UTC(
+      Number(values.year),
+      Number(values.month) - 1,
+      Number(values.day) + 1
+    ) - 3 * 60 * 60 * 1000;
+
+  return Math.max(
+    1,
+    Math.ceil((nextMidnightUTC - Date.now()) / 1000)
+  );
+}
+
+async function getCooldown(env, userId, command) {
+  const key = `cooldown:${command}:${userId}`;
+
+  const saved = await env.CHAT_HISTORY.get(
+    key,
+    "json"
+  );
+
+  if (!saved?.day) {
+    return 0;
+  }
+
+  if (saved.day === getMoscowDayKey()) {
+    return getSecondsUntilMoscowMidnight();
+  }
+
+  return 0;
+}
+
+async function setCooldown(env, userId, command) {
+  const key = `cooldown:${command}:${userId}`;
+
+  await env.CHAT_HISTORY.put(
+    key,
+    JSON.stringify({
+      day: getMoscowDayKey()
+    }),
+    {
+      expirationTtl: 172800
+    }
+  );
+}
+
+function formatCooldown(seconds) {
+  const hours = Math.floor(seconds / 3600);
+
+  const minutes = Math.ceil(
+    (seconds % 3600) / 60
+  );
+
+  if (hours > 0) {
+    return `${hours} ч. ${minutes} мин.`;
+  }
+
+  return `${minutes} мин.`;
+}
+
+async function getPredictionHistory(env, userId) {
+  try {
+    const history = await env.CHAT_HISTORY.get(
+      `predictions:${userId}`,
+      "json"
+    );
+
+    return Array.isArray(history) ? history : [];
+  } catch (error) {
+    console.error("Prediction history read error:", error);
+    return [];
+  }
+}
+
+async function savePredictionHistory(
+  env,
+  userId,
+  prediction
+) {
+  try {
+    const history = await getPredictionHistory(
+      env,
+      userId
+    );
+
+    history.push(prediction);
+
+    await env.CHAT_HISTORY.put(
+      `predictions:${userId}`,
+      JSON.stringify(history.slice(-20)),
+      {
+        expirationTtl: 2592000
+      }
+    );
+  } catch (error) {
+    console.error("Prediction history save error:", error);
+  }
+}
+
+function cleanPrediction(text) {
+  let result = cleanAIText(text)
+    .replace(/\n+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  const sentences = result.match(/[^.!?]+[.!?]+|[^.!?]+$/g);
+
+  if (sentences?.length) {
+    result = sentences
+      .slice(0, 2)
+      .join(" ")
+      .trim();
+  }
+
+  const words = result.split(/\s+/);
+
+  if (words.length > 30) {
+    result = words.slice(0, 30).join(" ");
+
+    if (!/[.!?…]$/.test(result)) {
+      result += "…";
+    }
+  }
+
+  return result;
+}
+
+function cleanHoroscope(text) {
+  return cleanAIText(text);
+}
+
+function getZodiacSign(day, month) {
+  const date = month * 100 + day;
+
+  if (date >= 1222 || date <= 119) return "Козерог";
+  if (date >= 120 && date <= 218) return "Водолей";
+  if (date >= 219 && date <= 320) return "Рыбы";
+  if (date >= 321 && date <= 419) return "Овен";
+  if (date >= 420 && date <= 520) return "Телец";
+  if (date >= 521 && date <= 620) return "Близнецы";
+  if (date >= 621 && date <= 722) return "Рак";
+  if (date >= 723 && date <= 822) return "Лев";
+  if (date >= 823 && date <= 922) return "Дева";
+  if (date >= 923 && date <= 1022) return "Весы";
+  if (date >= 1023 && date <= 1121) return "Скорпион";
+  if (date >= 1122 && date <= 1221) return "Стрелец";
+
+  return null;
+}
+
+async function saveZodiac(env, userId, sign) {
+  await env.CHAT_HISTORY.put(
+    `zodiac:${userId}`,
+    sign
+  );
+}
+
+async function getSavedZodiac(env, userId) {
+  return await env.CHAT_HISTORY.get(
+    `zodiac:${userId}`
+  );
+}
+
+async function handleZodiac(
+  env,
+  message,
+  chatId,
+  argument
+) {
+  const userId = message.from.id;
+
+  const match = argument.match(
+    /^(\d{1,2})[./-](\d{1,2})$/
+  );
+
+  if (!match) {
+    await sendTelegram(
+      env,
+      chatId,
+      "♈️ Чтобы узнать свой знак зодиака, напиши:\n\n/zodiac 05.05\n\nГде 05.05 — твой день и месяц рождения.\n\nЯ запомню знак, и повторять дату больше не придётся. 🔮",
+      message.message_id
+    );
+
+    return;
+  }
+
+  const day = Number(match[1]);
+  const month = Number(match[2]);
+
+  const validDate =
+    month >= 1 &&
+    month <= 12 &&
+    day >= 1 &&
+    day <= new Date(2024, month, 0).getDate();
+
+  if (!validDate) {
+    await sendTelegram(
+      env,
+      chatId,
+      "Кажется, календарь немного удивился такой дате. 😁\n\nПроверь день и месяц и попробуй ещё раз.",
+      message.message_id
+    );
+
+    return;
+  }
+
+  const sign = getZodiacSign(day, month);
+
+  await saveZodiac(env, userId, sign);
+
+  await sendTelegram(
+    env,
+    chatId,
+    `✨ Знак зодиака сохранён!\n\nТвой знак — ${sign}.\n\nТеперь ты можешь пользоваться командами /goroskop и /predskazanie.\n\nЗвёзды предупреждены. 🔮`,
+    message.message_id
+  );
+}
+
+async function handleEntertainment(
+  env,
+  message,
+  chatId,
+  command
+) {
+  const userId = message.from.id;
+  const firstName = message.from.first_name || "Друг";
+
+  let sign = null;
+
+  if (command === "goroskop") {
+    sign = await getSavedZodiac(env, userId);
+
+    if (!sign) {
+      await sendTelegram(
+        env,
+        chatId,
+        `🔮 ${firstName}, сначала познакомимся со звёздами!\n\nУкажи дату рождения:\n/zodiac 05.05\n\nПосле этого гороскоп будет доступен автоматически.`,
+        message.message_id
+      );
+
+      return;
+    }
+
+    const remaining = await getCooldown(
+      env,
+      userId,
+      "goroskop"
+    );
+
+    if (remaining > 0) {
+      await sendTelegram(
+        env,
+        chatId,
+        `⏳ ${firstName}, гороскоп уже был получен!\n\nСледующий выпуск будет доступен после московской полуночи — через ${formatCooldown(remaining)}.\n\nЗвёзды тоже нуждаются в отдыхе. 😁`,
+        message.message_id
+      );
+
+      return;
+    }
+  }
+
+  await sendTyping(env, chatId);
+
+  const today = getMoscowDayKey();
+
+  let prompt;
+  let systemPrompt;
+
+  if (command === "goroskop") {
+    systemPrompt = HOROSCOPE_PROMPT;
+
+    prompt = `
+
+Имя человека: ${firstName}
+
+Знак зодиака: ${sign}
+
+Дата по Москве: ${today}
+
+Создай оригинальный шуточный гороскоп на сегодня.
+
+Обращайся непосредственно к человеку.
+
+Не используй мат.
+
+Не используй Markdown-разметку.
+
+`;
+  } else {
+    systemPrompt = PREDICTION_PROMPT;
+
+    const history = await getPredictionHistory(
+      env,
+      userId
+    );
+
+    const previousPredictions = history.length
+      ? history.map((item, index) => `${index + 1}. ${item}`).join("\n")
+      : "Предыдущих предсказаний пока нет.";
+
+    prompt = `
+
+Имя человека: ${firstName}
+
+Дата: ${today}
+
+Предыдущие предсказания этого человека.
+
+НЕ ПОВТОРЯЙ их идеи, ситуации, шутки и формулировки:
+
+${previousPredictions}
+
+Придумай совершенно новую короткую шутку-предсказание.
+
+Обращайся непосредственно к ${firstName}.
+
+Не используй мат.
+
+Строго соблюдай ограничение до 30 слов.
+
+`;
+  }
+
+  try {
+    let answer = await generateWithGemini(
+      env,
+      prompt,
+      systemPrompt
+    );
+
+    if (command === "goroskop") {
+      answer = cleanHoroscope(answer);
+    } else {
+      answer = cleanPrediction(answer);
+    }
+
+    await sendTelegram(
+      env,
+      chatId,
+      answer,
+      message.message_id
+    );
+
+    if (command === "predskazanie") {
+      await savePredictionHistory(
+        env,
+        userId,
+        answer
+      );
+    }
+
+    if (command === "goroskop") {
+      await setCooldown(
+        env,
+        userId,
+        "goroskop"
+      );
+    }
+
+    console.log(
+      `Bad Vesti ${command} sent to user ${userId}`
+    );
+  } catch (error) {
+    console.error(
+      `Entertainment error (${command}):`,
+      error
+    );
+
+    await sendTelegram(
+      env,
+      chatId,
+      "🔮 Вселенная временно потеряла связь со своими спутниками. Попробуй ещё раз чуть позже.",
+      message.message_id
+    );
+  }
+}export default {
+  async scheduled(controller, env, ctx) {
+    console.log("Cron triggered:", controller.cron);
+    ctx.waitUntil(runDailyVesti(env));
+  },
+
+  async fetch(request, env) {
+    if (request.method !== "POST") {
+      return new Response("Bad Vesti is alive 😈");
+    }
+
+    if (
+      !env.BOT_TOKEN ||
+      !env.GEMINI_API_KEY ||
+      !env.CHAT_HISTORY
+    ) {
+      console.error("Missing environment configuration");
+
+      return new Response(
+        "Missing secrets or KV binding",
+        { status: 500 }
+      );
+    }
+
+    let update;
+
+    try {
+      update = await request.json();
+    } catch {
+      return new Response("Invalid JSON", {
+        status: 400
+      });
+    }
+
+    const message = update.message;
+
+    if (
+      !message ||
+      !message.text ||
+      message.from?.is_bot
+    ) {
+      return new Response("OK");
+    }
+
+    const chatId = message.chat.id;
+    const text = message.text.trim();
+
+    try {
+      const bot = await getBotInfo(env);
+
+      const isPrivate =
+        message.chat.type === "private";
+
+      const commandMatch = text.match(
+        /^\/(vesti|goroskop|predskazanie|zodiac)(?:@(\w+))?(?:\s+([\s\S]*))?$/i
+      );
+
+      let command = null;
+      let argument = "";
+
+      if (commandMatch) {
+        const target = commandMatch[2];
+
+        if (
+          !target ||
+          target.toLowerCase() === bot.username.toLowerCase()
+        ) {
+          command = commandMatch[1].toLowerCase();
+          argument = commandMatch[3]?.trim() || "";
+        }
+      }
+
+      const isMention = text.toLowerCase().includes(
+        `@${bot.username.toLowerCase()}`
+      );
+
+      const isReply =
+        message.reply_to_message?.from?.id === bot.id;
+
+      // Сохраняем обычные сообщения группы для /vesti.
+      // Команды и сообщения ботов в историю не попадают.
+
+      if (
+        !isPrivate &&
+        !command &&
+        !text.startsWith("/")
+      ) {
+        await saveChatMessage(env, message);
+      }
+
+      // В группах отвечаем только на обращение.
+
+      if (
+        !isPrivate &&
+        !command &&
+        !isMention &&
+        !isReply
+      ) {
+        return new Response("OK");
+      }
+
+      if (command === "zodiac") {
+        await handleZodiac(
+          env,
+          message,
+          chatId,
+          argument
+        );
+
+        return new Response("OK");
+      }
+
+      if (
+        command === "goroskop" ||
+        command === "predskazanie"
+      ) {
+        await handleEntertainment(
+          env,
+          message,
+          chatId,
+          command
+        );
+
+        return new Response("OK");
+      }
+
+      // Для /vesti используем аргумент команды.
+      // Для обычного обращения удаляем упоминание бота.
+
+      const cleanText = command === "vesti"
+        ? argument
+        : text.replace(
+            new RegExp(`@${bot.username}`, "ig"),
+            ""
+          ).trim();
+
+      const isVestiCommand = command === "vesti";
+
+      let prompt;
+
+      if (isVestiCommand) {
+        const chatHistory = await getChatHistory(
+          env,
+          chatId
+        );
+
+        prompt = buildVestiPrompt(
+          chatHistory,
+          cleanText
+        );
+      } else {
+        prompt = cleanText || text;
+      }
+
+      await sendTyping(env, chatId);
+
+      let answer;
+
+      try {
+        answer = await generateWithGemini(
+          env,
+          prompt
+        );
+      } catch (error) {
+        console.error("AI unavailable:", error);
+
+        await sendTelegram(
+          env,
+          chatId,
+          "Бля, у меня обе мозговые извилины временно недоступны. Попробуй ещё раз чуть позже 🤡",
+          message.message_id
+        );
+
+        return new Response("OK");
+      }
+
+      await sendTelegram(
+        env,
+        chatId,
+        answer,
+        message.message_id
+      );
+
+      console.log("Bad Vesti replied successfully");
+    } catch (error) {
+      console.error("Bad Vesti error:", error);
+    }
+
+    return new Response("OK");
+  }
+};
