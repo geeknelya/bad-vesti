@@ -969,10 +969,107 @@ async function maybeJoinConversation(env, message, text) {
   finally { autoInFlight.delete(id); }
 }
 
+const HEALTH_CRON = "*/15 * * * *";
+const EXPECTED_WEBHOOK = "https://bad-vesti.gudkovm393.workers.dev";
+const HEALTH_KEY = "diagnostics:last";
+const DIAG_CHAT = "-5497814989";
+
+async function diagnosticTelegram(env, method, body) {
+  const response = await fetch(TELEGRAM_API + "/bot" + env.BOT_TOKEN + "/" + method, {
+    method: "POST", headers: {"Content-Type":"application/json"},
+    body: JSON.stringify(body || {}), signal: AbortSignal.timeout(8000)
+  });
+  const result = await response.json();
+  if (!response.ok || !result.ok) throw Error("Telegram HTTP " + response.status);
+  return result.result;
+}
+
+async function checkHealth(env, allowRepair = false) {
+  const report = {at: Date.now(), telegram:"error", webhook:"unknown", gemini:"unknown", kv:"error", pending:null, repaired:false};
+  const jobs = [
+    (async () => {
+      try {
+        if (!env.BOT_TOKEN) return;
+        await diagnosticTelegram(env,"getMe");
+        report.telegram = "ok";
+        const info = await diagnosticTelegram(env,"getWebhookInfo");
+        report.pending = Number(info.pending_update_count || 0);
+        const expected = EXPECTED_WEBHOOK;
+        report.webhook = info.url === expected ? "ok" : info.url ? "mismatch" : "missing";
+        if (info.last_error_date && Date.now() - info.last_error_date * 1000 < 30 * 60000) report.recentDeliveryError = true;
+        // Never overwrite a nonempty webhook. Repair requires explicit opt-in.
+        if (allowRepair && env.AUTO_REPAIR_WEBHOOK === "true" && report.webhook === "missing" && env.WEBHOOK_SECRET) {
+          await diagnosticTelegram(env,"setWebhook",{url:expected,secret_token:env.WEBHOOK_SECRET,drop_pending_updates:false});
+          const verified = await diagnosticTelegram(env,"getWebhookInfo");
+          report.repaired = verified.url === expected;
+          report.webhook = report.repaired ? "ok" : "error";
+        }
+      } catch (_) { if(report.telegram === "ok") report.webhook = "error"; }
+    })(),
+    (async () => {
+      try {
+        if (!env.GEMINI_API_KEY) {report.gemini="error";return;}
+        const response = await fetch(GEMINI_API + MODELS[0], {
+          headers:{"x-goog-api-key":env.GEMINI_API_KEY},signal:AbortSignal.timeout(8000)
+        });
+        const data = await response.json();
+        report.gemini = response.ok && data.name ? "ok" : "error";
+      } catch (_) {report.gemini="error";}
+    })(),
+    (async () => {
+      try {
+        if (!env.CHAT_HISTORY) return;
+        await env.CHAT_HISTORY.get(HEALTH_KEY);
+        report.kv="read_ok";
+      } catch (_) {}
+    })()
+  ];
+  await Promise.all(jobs);
+  return report;
+}
+
+function healthText(r) {
+  const icon = v => v === "ok" || v === "read_ok" ? "✅" : v === "unknown" ? "⚪" : "⚠️";
+  return ["🛡️ BAD VESTI 2.2 — диагностика",
+    "✅ Worker отвечает",
+    icon(r.telegram)+" Telegram API: "+r.telegram,
+    icon(r.webhook)+" Webhook: "+r.webhook,
+    icon(r.gemini)+" Gemini (доступ к модели): "+r.gemini,
+    icon(r.kv)+" KV: "+r.kv,
+    "Очередь Telegram: "+(r.pending ?? "неизвестно"),
+    r.recentDeliveryError ? "⚠️ Недавняя ошибка доставки Telegram" : "",
+    r.repaired ? "🔧 Webhook восстановлен" : "",
+    "Время проверки: "+new Date(r.at).toLocaleString("ru-RU",{timeZone:"Europe/Moscow"})+" МСК",
+    "Проверка модели не проверяет квоту генерации."
+  ].filter(Boolean).join("\n");
+}
+
+function healthSignature(r) {
+  return [r.telegram,r.webhook,r.gemini,r.kv,r.recentDeliveryError?"delivery":"",r.pending>20?"queue":""].join("|");
+}
+
+async function runHealth(env) {
+  let prev = null;
+  try {prev = await env.CHAT_HISTORY.get(HEALTH_KEY,"json");} catch (_) {}
+  const r = await checkHealth(env,true);
+  try {
+    await env.CHAT_HISTORY.put(HEALTH_KEY, JSON.stringify({...r,kv:"ok"}),{expirationTtl:172800});
+    r.kv="ok";
+  } catch (_) {r.kv="error";}
+  const healthy = r.telegram==="ok" && r.webhook==="ok" && r.gemini==="ok" && r.kv==="ok" && !r.recentDeliveryError && !(r.pending>20);
+  console.log("health",JSON.stringify(r));
+  // Alerts only to explicitly configured destination; default is silent.
+  if (env.HEALTH_ALERT_CHAT_ID && r.telegram==="ok" && (r.repaired || (prev ? healthSignature(prev)!==healthSignature(r) : !healthy))) {
+    try {await sendTelegram(env,env.HEALTH_ALERT_CHAT_ID,(healthy?"🟢 Системы восстановлены или проверены\n":"⚠️ Изменение состояния систем\n")+healthText(r));} catch (_) {console.error("Health alert delivery failed");}
+  }
+}
+
 export default {
   async scheduled(controller, env, ctx) {
     console.log("Cron triggered:", controller.cron);
-    ctx.waitUntil(runDailyVesti(env));
+    if (controller.cron === HEALTH_CRON) ctx.waitUntil(runHealth(env));
+    else if (controller.cron === "0 18 * * *") ctx.waitUntil(runDailyVesti(env));
+    else console.warn("Unknown cron; ignored", controller.cron);
   },
 
   async fetch(request, env) {
@@ -992,6 +1089,8 @@ export default {
         { status: 500 }
       );
     }
+
+    if (env.WEBHOOK_SECRET && request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== env.WEBHOOK_SECRET) return new Response("Forbidden",{status:403});
 
     let update;
 
@@ -1023,7 +1122,7 @@ export default {
         message.chat.type === "private";
 
       const commandMatch = text.match(
-        /^\/(vesti|goroskop|predskazanie|zodiac|chatid)(?:@(\w+))?(?:\s+([\s\S]*))?$/i
+        /^\/(vesti|goroskop|predskazanie|zodiac|chatid|status)(?:@(\w+))?(?:\s+([\s\S]*))?$/i
       );
 
       let command = null;
@@ -1050,6 +1149,16 @@ export default {
             "\nТип: " + ({"group":"Групповой чат","supergroup":"Супергруппа","private":"Личный чат"}[chat.type] || chat.type),
             message.message_id);
         }
+        return new Response("OK");
+      }
+
+      if (commandMatch && commandMatch[1].toLowerCase() === "status") {
+        if (command !== "status" || String(chatId) !== DIAG_CHAT) return new Response("OK");
+        // Test group only. Use cached scheduled check where fresh; no AI generation.
+        let report = null;
+        try {report = await env.CHAT_HISTORY.get(HEALTH_KEY,"json");} catch (_) {}
+        if (!report || Date.now()-report.at > 15*60000) report = await checkHealth(env,false);
+        await sendTelegram(env,chatId,healthText(report),message.message_id);
         return new Response("OK");
       }
 
