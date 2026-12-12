@@ -1,0 +1,17 @@
+-- Additive migration. Existing KV keys are not deleted.
+CREATE TABLE IF NOT EXISTS group_history_state (
+  chat_id TEXT PRIMARY KEY NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_group_history_expiry ON group_history_state(expires_at);
+CREATE TABLE IF NOT EXISTS group_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  chat_id TEXT NOT NULL,
+  entry_key TEXT NOT NULL,
+  name TEXT NOT NULL,
+  text TEXT NOT NULL,
+  date TEXT NOT NULL,
+  timestamp INTEGER NOT NULL,
+  UNIQUE(chat_id, entry_key)
+);
+CREATE INDEX IF NOT EXISTS idx_group_history_chat_order ON group_history(chat_id, id);
