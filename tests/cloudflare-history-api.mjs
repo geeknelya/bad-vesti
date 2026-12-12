@@ -34,6 +34,11 @@ const mockFetch=async(raw,options)=>{
    const offset=Number(url.searchParams.get('cursor')||0);
    const page=keys.slice(offset,offset+1).map(([name,value])=>({name,expiration:value.expiration}));
    const cursor=kvFault==='cursor-loop'?'1':offset+1<keys.length?String(offset+1):'';
+   if(kvFault==='missing-info')return ok({result:page});
+   if(kvFault==='invalid-cursor')return ok({result:page,result_info:{cursor:123}});
+   if(!cursor&&kvFault==='terminal-omitted')return ok({result:page,result_info:{count:page.length}});
+   if(!cursor&&kvFault==='terminal-null')return ok({result:page,result_info:{cursor:null}});
+   if(kvFault==='early-terminal')return ok({result:page,result_info:{count:page.length}});
    return ok({result:page,result_info:{cursor}});
  }
  if(url.pathname.includes('/values/')){
@@ -92,6 +97,14 @@ check('KV reads preserve text and absolute expiry',snap.groups[0].history[1].tex
 check('collector performs GET only',calls.every(x=>x.method==='GET'));
 await rejects('reviewed inventory mismatch stops capture',()=>collectStableHistory(reader,{expectedInventory:['-10'],confirmFrozen:true}),/differs/);
 for(const [fault,pattern] of [['list-error',/HTTP 500/],['cursor-loop',/Repeated KV cursor|Duplicate key/],['read-error',/HTTP 404/],['bad-json',/Invalid KV history JSON/],['expiry-mismatch',/expiry changed/]]){
+ kvFault=fault;
+ await rejects('capture rejects '+fault,capture,pattern);
+}
+for(const variant of ['terminal-omitted','terminal-null']){
+ kvFault=variant;
+ check('valid KV pagination '+variant,(await capture()).snapshotId===snap.snapshotId);
+}
+for(const [fault,pattern] of [['missing-info',/Invalid KV pagination metadata/],['invalid-cursor',/Invalid pagination cursor/],['early-terminal',/differs/]]){
  kvFault=fault;
  await rejects('capture rejects '+fault,capture,pattern);
 }

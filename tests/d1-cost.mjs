@@ -49,6 +49,8 @@ try {
   assert.equal(await api.saveChatMessage(env,message(201),201),false);
   const duplicate=summarize('duplicate-update');
   assert.equal(duplicate.write,0);
+  assert.ok(duplicate.read<=20,'duplicate must not scan full history');
+  assert.ok(normal.read<=250,'full-group write must avoid redundant history scan');
   await db.prepare('UPDATE group_history_state SET expires_at=? WHERE chat_id=?').bind(now-1,group).run();
   assert.equal(await api.saveChatMessage(env,message(202),202),true);
   const expired=summarize('expired-group-renewal');

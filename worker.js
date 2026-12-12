@@ -327,7 +327,7 @@ async function saveChatMessage(env, message, updateId) {
   // the claim is inserted LAST so history and claim commit or roll back together.
   const unclaimed = "NOT EXISTS (SELECT 1 FROM telegram_updates WHERE update_id = ?)";
   const statements = [
-    db.prepare("DELETE FROM group_history WHERE chat_id IN (SELECT chat_id FROM group_history_state WHERE chat_id = ? AND expires_at <= ?) AND chat_id = ? AND " + unclaimed).bind(chatId, now, chatId, updateId)
+    db.prepare("DELETE FROM group_history WHERE chat_id = CASE WHEN " + unclaimed + " THEN (SELECT chat_id FROM group_history_state WHERE chat_id = ? AND expires_at <= ?) ELSE NULL END").bind(updateId, chatId, now)
   ];
   statements.push(db.prepare(
     "INSERT INTO group_history (chat_id,entry_key,name,text,date,timestamp) SELECT ?,?,?,?,?,? WHERE " + unclaimed + " ON CONFLICT(chat_id,entry_key) DO NOTHING"
@@ -336,8 +336,8 @@ async function saveChatMessage(env, message, updateId) {
     "INSERT INTO group_history_state (chat_id,expires_at) SELECT ?,? WHERE " + unclaimed + " ON CONFLICT(chat_id) DO UPDATE SET expires_at = MAX(expires_at, excluded.expires_at)"
   ).bind(chatId, now + GROUP_HISTORY_TTL_MS, updateId));
   statements.push(db.prepare(
-    "DELETE FROM group_history WHERE chat_id = ? AND id <= (SELECT id FROM group_history WHERE chat_id = ? ORDER BY id DESC LIMIT 1 OFFSET 200) AND " + unclaimed
-  ).bind(chatId, chatId, updateId));
+    "DELETE FROM group_history WHERE chat_id = CASE WHEN " + unclaimed + " THEN ? ELSE NULL END AND id <= (SELECT id FROM group_history WHERE chat_id = CASE WHEN " + unclaimed + " THEN ? ELSE NULL END ORDER BY id DESC LIMIT 1 OFFSET 200)"
+  ).bind(updateId, chatId, updateId, chatId));
   statements.push(db.prepare(
     "INSERT INTO telegram_updates (update_id, received_at) VALUES (?,?) ON CONFLICT(update_id) DO NOTHING"
   ).bind(updateId, now));

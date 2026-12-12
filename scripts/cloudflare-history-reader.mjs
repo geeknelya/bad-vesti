@@ -34,9 +34,10 @@ export function createKVHistoryReader({accountId,namespaceId,token,fetchImpl=glo
         requireThat(Number.isSafeInteger(row.expiration)&&row.expiration>0&&Number.isSafeInteger(row.expiration*1000),'Missing or invalid absolute KV expiry');
         found.set(row.name,row.expiration);
       }
-      requireThat(payload.result_info&&Object.hasOwn(payload.result_info,'cursor'),'Missing KV pagination cursor');
+      // The API cursor is optional on the terminal page. Still reject malformed metadata.
+      requireThat(payload.result_info&&typeof payload.result_info==='object'&&!Array.isArray(payload.result_info),'Invalid KV pagination metadata');
       const next=payload.result_info.cursor;
-      requireThat(next===null||typeof next==='string','Invalid pagination cursor');
+      requireThat(next===undefined||next===null||typeof next==='string','Invalid pagination cursor');
       cursor=next||'';
       if(cursor){requireThat(!cursors.has(cursor),'Repeated KV cursor');cursors.add(cursor);}
     } while(cursor);
