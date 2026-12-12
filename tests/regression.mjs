@@ -288,6 +288,7 @@ function journalFixture(){
  const claims=()=>database.prepare('SELECT count(*) n FROM telegram_updates').get().n;
  const pause=()=>database.exec('UPDATE group_history_control SET ready=0');
  let fault='',calls=0,sends=0,sendBarrier=null,healthBarrier=null;
+ const journalLogs=[];
  const counted={prepare(q){
   const stmt=binding.prepare(q);
   return {bind(...args){const bound=stmt.bind(...args);return {...bound,async run(){
@@ -309,19 +310,26 @@ function journalFixture(){
   if(url.endsWith('/sendMessage')){
    sends++;
    if(sendBarrier){sendBarrier.entered.resolve();await sendBarrier.release.promise;}
+   if(fault.startsWith('http-')){
+     const status=Number(fault.slice(5));
+     return {ok:false,status,json:async()=>({ok:false,error_code:status,description:'synthetic refusal'})};
+   }
+   if(fault==='bad-json')return {ok:false,status:403,json:async()=>{throw Error('invalid JSON');}};
+   if(fault==='mismatch')return {ok:false,status:403,json:async()=>({ok:false,error_code:500})};
+   if(fault==='timeout')throw Error('synthetic timeout');
    return ok({message_id:sends});
   }
   throw Error('Unexpected mocked endpoint');
  };
  const storage=new Map();
- const e={BOT_TOKEN:'synthetic',GEMINI_API_KEY:'synthetic',WEBHOOK_SECRET:'synthetic',BAD_VESTI_DB:counted,CHAT_HISTORY:{
+ const e={BOT_TOKEN:'synthetic',GEMINI_API_KEY:'synthetic',WEBHOOK_SECRET:'synthetic',ADMIN_USER_ID:'123',BAD_VESTI_DB:counted,CHAT_HISTORY:{
   async get(k,type){const v=storage.get(k)??null;return type==='json'&&v!==null?JSON.parse(v):v;},
   async put(k,v){storage.set(k,v);if(fault==='kv-ack')throw Error('synthetic lost KV acknowledgment');}
  }};
- const instance=new Function('fetch','console',source.replace('export default {','const worker = {')+'\nreturn worker;')(net,{log(){},warn(){},error(){}});
+ const instance=new Function('fetch','console',source.replace('export default {','const worker = {')+'\nreturn worker;')(net,{log(label,value){if(label==='history_operation')journalLogs.push(JSON.parse(value));},warn(){},error(){}});
  const req=(id,text='/chatid')=>instance.fetch(new Request('https://example.invalid/',{method:'POST',headers:{'X-Telegram-Bot-Api-Secret-Token':'synthetic'},body:JSON.stringify({update_id:id,message:{chat:{id:123,type:'private'},from:{id:123,first_name:'Test'},message_id:id,text}})}),e);
  const cron=async()=>{const jobs=[];await instance.scheduled({cron:'*/15 * * * *',scheduledTime:Date.parse('2026-12-12T12:00:00Z')},e,{waitUntil(p){jobs.push(p);}});await Promise.all(jobs);};
- return {database,pending,claims,pause,req,cron,storage,counts:()=>({calls,sends}),fault(v){fault=v;},holdSend(){return sendBarrier={entered:deferred(),release:deferred()};},holdHealth(){return healthBarrier={entered:deferred(),release:deferred()};}};
+ return {database,pending,claims,pause,req,cron,storage,journalLogs,counts:()=>({calls,sends}),fault(v){fault=v;},holdSend(){return sendBarrier={entered:deferred(),release:deferred()};},holdHealth(){return healthBarrier={entered:deferred(),release:deferred()};}};
 }
 {
  const j=journalFixture(),barrier=j.holdSend();
@@ -371,5 +379,22 @@ for(const mode of ['admit-ack','finish-before','finish-ack']){
   j.pause();j.fault('');await j.cron();
   check('uncertain journal record is not automatically deleted',j.pending().length===1&&j.pending()[0].uncertain===1);
  }finally{j.database.close();}
+}
+// A confirmed Bot API client rejection is not an unknown delivery.
+// Exercise both normal /chatid and administrative sendMessage paths.
+for(const command of ['/chatid','/admin']){
+ for(const [mode,uncertain] of [['http-400',false],['http-403',false],['http-429',false],['http-500',true],['bad-json',true],['mismatch',true],['timeout',true]]){
+  const j=journalFixture();
+  try{
+   j.fault(mode);
+   const response=await j.req(1,command);
+   j.pause();
+   check(command+' '+mode+' classifies delivery without releasing claim',
+     response.status===200&&j.claims()===1&&j.counts().sends===1&&j.pending().length===Number(uncertain)&&(!uncertain||j.pending()[0].uncertain===1));
+   const last=j.journalLogs.at(-1),first=j.journalLogs[0];
+   check(command+' '+mode+' has private operation correlation',
+     first?.phase==='admission_started'&&last?.phase===(uncertain?'finished_uncertain':'finished')&&first.operation_id===last.operation_id&&Object.keys(last).sort().join(',')==='generation,kind,operation_id,phase'&&(!uncertain||j.database.prepare('SELECT operation_id FROM group_history_operations').get().operation_id===last.operation_id));
+  }finally{j.database.close();}
+ }
 }
 console.log(`\n${passed}/${passed} local mock checks passed. Expected synthetic error logs: ${errors.length}. No network calls. No production changes.`);

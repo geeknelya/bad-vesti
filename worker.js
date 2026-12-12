@@ -145,7 +145,16 @@ function recordMetric(env, type, duration = 0) {
   console.log("vesti_metric",JSON.stringify({type,duration:Math.max(0,Number(duration)||0)}));
 }
 
+// A matching explicit Bot API client rejection is a known failure.
+// Network failures, 5xx and inconsistent responses remain uncertain.
+function confirmedTelegramRejection(response, data) {
+  return [400,401,403,404,429].includes(response.status) &&
+    response.ok === false && data?.ok === false &&
+    data.error_code === response.status;
+}
+
 async function sendTelegram(env, chatId, text, replyTo) {
+  let rejected = false;
   try {
   const response = await fetch(
     `${TELEGRAM_API}/bot${env.BOT_TOKEN}/sendMessage`,
@@ -165,18 +174,17 @@ async function sendTelegram(env, chatId, text, replyTo) {
 
   const data = await response.json();
 
-  if (!response.ok || !data.ok) {
-    throw new Error(
-      `Telegram error: ${JSON.stringify(data)}`
-    );
+  if (!response.ok || data?.ok !== true) {
+    rejected = confirmedTelegramRejection(response, data);
+    throw new Error("Telegram HTTP " + response.status);
   }
 
     recordMetric(env,"telegram_sent");
     return data;
   } catch (error) {
-    markOperationUncertain(env);
+    if (!rejected) markOperationUncertain(env);
     recordMetric(env,"telegram_error");
-    throw error;
+    throw new Error(rejected ? "Telegram rejected sendMessage" : "Telegram sendMessage outcome uncertain");
   }
 }
 
@@ -308,7 +316,7 @@ async function generateWithGemini(
 const GROUP_HISTORY_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 // The new Worker must not accept updates until the owner has verified
-// the complete, frozen KV snapshot. Missing/disabled state fails closed.
+// the approved D1 snapshot (including an intentional empty start).
 async function groupHistoryReady(env) {
   const row = await env.BAD_VESTI_DB.prepare(
     "SELECT ready,snapshot_id,generation FROM group_history_control WHERE singleton = ?"
@@ -336,12 +344,26 @@ function markOperationUncertain(env) {
   if (env[OPERATION_TRACKER]) env[OPERATION_TRACKER].uncertain = true;
 }
 
+function logOperation(operation, phase) {
+  // Correlation only: no chat ID, update ID, content, tokens or API payloads.
+  console.log("history_operation", JSON.stringify({
+    operation_id:operation.id, generation:operation.gate.generation, kind:operation.kind, phase
+  }));
+}
+
 async function admitOperation(env, kind, gate) {
-  const operation = {id:crypto.randomUUID(), gate, uncertain:false};
-  const result = await env.BAD_VESTI_DB.prepare(
-    "INSERT INTO group_history_operations(operation_id,generation,kind,started_at) SELECT ?,?,?,? WHERE " + HISTORY_WRITE_GATE
-  ).bind(operation.id, gate.generation, kind, Date.now(), ...historyGateParams(gate)).run();
-  if (result?.success !== true || result.meta?.changes !== 1) throw new Error("Operation admission denied");
+  const operation = {id:crypto.randomUUID(), gate, kind, uncertain:false};
+  logOperation(operation,"admission_started");
+  try {
+    const result = await env.BAD_VESTI_DB.prepare(
+      "INSERT INTO group_history_operations(operation_id,generation,kind,started_at) SELECT ?,?,?,? WHERE " + HISTORY_WRITE_GATE
+    ).bind(operation.id, gate.generation, kind, Date.now(), ...historyGateParams(gate)).run();
+    if (result?.success !== true || result.meta?.changes !== 1) throw new Error("Operation admission denied");
+  } catch (error) {
+    logOperation(operation,"admission_failed");
+    throw error;
+  }
+  logOperation(operation,"admitted");
   // Binding methods must be called on the original KV namespace.
   const kv = env.CHAT_HISTORY;
   operation.env = {...env, [OPERATION_TRACKER]:operation};
@@ -362,9 +384,10 @@ async function finishOperation(env, operation) {
       : "DELETE FROM group_history_operations WHERE operation_id=? AND generation=?";
     const result = await env.BAD_VESTI_DB.prepare(query).bind(operation.id, operation.gate.generation).run();
     if (result?.success !== true || result.meta?.changes !== 1) throw new Error("Operation completion not confirmed");
+    logOperation(operation,operation.uncertain ? "finished_uncertain" : "finished");
   } catch (_) {
     // A stranded record blocks cutover. No TTL or automatic deletion.
-    console.error("Operation completion uncertain");
+    logOperation(operation,"completion_unconfirmed");
   }
 }
 
@@ -1176,17 +1199,21 @@ async function adminReport(env, chatId, fresh = false) {
 }
 
 async function diagnosticTelegram(env, method, body) {
+  let rejected = false;
   try {
     const response = await fetch(TELEGRAM_API + "/bot" + env.BOT_TOKEN + "/" + method, {
       method: "POST", headers: {"Content-Type":"application/json"},
       body: JSON.stringify(body || {}), signal: AbortSignal.timeout(8000)
     });
     const result = await response.json();
-    if (!response.ok || !result.ok) throw Error("Telegram HTTP " + response.status);
+    if (!response.ok || result?.ok !== true) {
+      rejected = confirmedTelegramRejection(response,result);
+      throw Error("Telegram HTTP " + response.status);
+    }
     return result.result;
   } catch (error) {
-    if (method !== "getMe" && method !== "getWebhookInfo") markOperationUncertain(env);
-    throw error;
+    if (!rejected && method !== "getMe" && method !== "getWebhookInfo") markOperationUncertain(env);
+    throw Error(rejected ? "Telegram API rejected request" : "Telegram API request failed");
   }
 }
 
