@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { makeLocalD1 } from './local-d1.mjs';
 import { prepareSnapshot } from '../scripts/history-snapshot.mjs';
 import { createKVHistoryReader, collectStableHistory } from '../scripts/cloudflare-history-reader.mjs';
-import { createD1HistoryClient, importD1History, exportD1History, replaceD1History } from '../scripts/cloudflare-d1-history.mjs';
+import { createD1HistoryClient, importD1History, exportD1History, replaceD1History, getCutoverStatus, pauseD1History, activateD1History } from '../scripts/cloudflare-d1-history.mjs';
 import { createKVHistoryRestorer, restoreKVHistory } from '../scripts/cloudflare-kv-restore.mjs';
 
 // Real SQLite + synthetic HTTP responses. Never call a remote endpoint.
@@ -76,6 +76,10 @@ const mockFetch=async(raw,options)=>{
    const {sql:query,params}=body;
    if(d1Fault==='bad-response')return ok({result:[]});
    if(d1Fault==='before-insert'&&query.startsWith('INSERT INTO group_history('))throw Error('synthetic network fault');
+   if(d1Fault==='activation-race'&&query.startsWith('UPDATE group_history_control SET ready=1,generation=')){
+     sql.prepare('INSERT INTO group_history_operations(operation_id,generation,kind,started_at) VALUES (?,?,?,?)').run('racing-op',0,'cron',now);
+     d1Fault='';
+   }
    const statement=sql.prepare(query);
    let rows=[],changes=0;
    if(query.startsWith('SELECT'))rows=statement.all(...params);
@@ -171,5 +175,43 @@ check('replacement verifies final hash',replacement.snapshotId===reexport.snapsh
 check('replacement retains new KV message',reexport.groups.find(g=>g.chatId==='-10').history.at(-1).text==='after rollback');
 check('replacement retains expired marker without content',reexport.groups.find(g=>g.chatId==='-20').history.length===0);
 check('replacement preserves claims and remains paused',!!sql.prepare('SELECT 1 FROM telegram_updates WHERE update_id=42').get()&&sql.prepare('SELECT ready FROM group_history_control').get().ready===0);
+// Administrative state transitions and journal checks; SQLite-backed REST mock only.
+const paused=await getCutoverStatus(d1);
+check('paused verified target reports drained',paused.drained&&paused.pending===0&&paused.uncertain===0);
+const activation={confirmFrozen:true,confirmExclusive:true,confirmActivation:true,expectedGeneration:paused.state.generation,expectedSnapshotId:paused.state.snapshot_id,approvedSnapshotId:reexport.snapshotId};
+await rejects('activation needs explicit approval',()=>activateD1History(d1,{...activation,confirmActivation:false}),/approval/);
+await rejects('activation needs exclusive operator confirmation',()=>activateD1History(d1,{...activation,confirmExclusive:false}),/approval/);
+await rejects('activation rejects wrong generation',()=>activateD1History(d1,{...activation,expectedGeneration:activation.expectedGeneration+1}),/changed/);
+await rejects('activation rejects unverified contents',()=>activateD1History(d1,{...activation,approvedSnapshotId:'0'.repeat(64)}),/differs/);
+const insertOp=sql.prepare('INSERT INTO group_history_operations(operation_id,generation,kind,started_at,uncertain) VALUES (?,?,?,?,?)');
+insertOp.run('active-op',paused.state.generation,'webhook',now,0);
+insertOp.run('uncertain-op',paused.state.generation,'cron',now,1);
+const blocked=await getCutoverStatus(d1);
+check('journal counts running and uncertain records',!blocked.drained&&blocked.pending===2&&blocked.uncertain===1);
+await rejects('unfinished operations block export',()=>exportD1History(d1,{confirmFrozen:true}),/operations/);
+await rejects('unfinished operations block replacement',()=>replaceD1History(d1,resumed,{...replaceOpts,approvedD1SnapshotId:reexport.snapshotId}),/operations/);
+await rejects('unfinished operations block activation',()=>activateD1History(d1,activation),/operations/);
+sql.exec("DELETE FROM group_history_operations WHERE operation_id='active-op'");
+check('uncertain record alone still blocks drain',!(await getCutoverStatus(d1)).drained);
+await rejects('uncertain operation blocks activation',()=>activateD1History(d1,activation),/operations/);
+// Only the synthetic fixture simulates reconciliation by deleting records.
+sql.exec('DELETE FROM group_history_operations');
+d1Fault='activation-race';
+await rejects('activation CAS rejects journal row appearing after verification',()=>activateD1History(d1,activation),/CAS failed/);
+check('failed activation does not open admission',(await getCutoverStatus(d1)).state.ready===0);
+sql.exec('DELETE FROM group_history_operations');
+const activated=await activateD1History(d1,activation);
+check('activation increments generation and confirms verified hash',activated.ready&&activated.generation===paused.state.generation+1&&activated.snapshotId===reexport.snapshotId);
+await rejects('stale activation cannot be replayed',()=>activateD1History(d1,activation),/changed/);
+const pause={confirmPause:true,expectedGeneration:activated.generation,expectedSnapshotId:activated.snapshotId};
+await rejects('pause requires explicit approval',()=>pauseD1History(d1,{...pause,confirmPause:false}),/approval/);
+await rejects('pause rejects stale generation',()=>pauseD1History(d1,{...pause,expectedGeneration:paused.state.generation}),/changed/);
+insertOp.run('in-flight',activated.generation,'webhook',now,0);
+const closed=await pauseD1History(d1,pause);
+check('pause closes admission but does not claim drain',closed.state.ready===0&&!closed.drained&&closed.pending===1);
+check('pause is idempotent for same generation',(await pauseD1History(d1,pause)).pending===1);
+sql.exec('DELETE FROM group_history_operations');
+check('paused journal becomes drained after completion',(await getCutoverStatus(d1)).drained);
+check('activation and pause preserve claims and history',!!sql.prepare('SELECT 1 FROM telegram_updates WHERE update_id=42').get()&&(await exportD1History(d1,{confirmFrozen:true})).snapshotId===reexport.snapshotId);
 sql.close();
 console.log(checks+'/'+checks+' mocked Cloudflare history API checks passed.');
