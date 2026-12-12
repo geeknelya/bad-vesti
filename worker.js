@@ -300,7 +300,9 @@ async function generateWithGemini(
   throw new Error(
     `All Gemini models failed: ${lastError}`
   );
-}const GROUP_HISTORY_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+}
+
+const GROUP_HISTORY_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 async function groupHistoryState(env, chatId) {
   return env.BAD_VESTI_DB.prepare(
@@ -313,63 +315,68 @@ async function legacyGroupHistory(env, chatId) {
   return Array.isArray(history) ? history.slice(-200) : [];
 }
 
-async function saveChatMessage(env, message) {
-  try {
-    const chatId = String(message.chat.id);
-    const db = env.BAD_VESTI_DB;
-    const state = await groupHistoryState(env, chatId);
-    // Read KV only before the first successful migration. Concurrent imports
-    // are guarded by the state row inside the same atomic D1 batch.
-    const legacy = state ? [] : await legacyGroupHistory(env, chatId);
-    const firstName = message.from?.first_name || "Участник";
-    const lastName = message.from?.last_name || "";
-    const username = message.from?.username ? ` (@${message.from.username})` : "";
-    const name = `${firstName} ${lastName}`.trim() + username;
-    const timestamp = (message.date || Date.now() / 1000) * 1000;
-    const date = new Date(timestamp).toLocaleString("ru-RU", {timeZone:"Europe/Moscow"});
-    const now = Date.now();
-    const statements = [];
-    // Expired histories cannot be revived by the legacy KV snapshot.
+async function saveChatMessage(env, message, updateId) {
+  const chatId = String(message.chat.id);
+  const db = env.BAD_VESTI_DB;
+  const state = await groupHistoryState(env, chatId);
+  const legacy = state ? [] : await legacyGroupHistory(env, chatId);
+  const firstName = message.from?.first_name || "Участник";
+  const lastName = message.from?.last_name || "";
+  const username = message.from?.username ? ` (@${message.from.username})` : "";
+  const name = `${firstName} ${lastName}`.trim() + username;
+  const timestamp = Math.trunc((message.date || Date.now() / 1000) * 1000);
+  const date = new Date(timestamp).toLocaleString("ru-RU", {timeZone:"Europe/Moscow"});
+  const now = Date.now();
+  // D1 batch is one transaction. Each mutation checks the update claim;
+  // the claim is inserted LAST so history and claim commit or roll back together.
+  const unclaimed = "NOT EXISTS (SELECT 1 FROM telegram_updates WHERE update_id = ?)";
+  const statements = [
+    db.prepare("DELETE FROM group_history WHERE chat_id = ? AND EXISTS (SELECT 1 FROM group_history_state WHERE chat_id = ? AND expires_at <= ?) AND " + unclaimed).bind(chatId, chatId, now, updateId)
+  ];
+  if (legacy.length) {
+    // One JSON parameter; state guard prevents competing imports.
     statements.push(db.prepare(
-      "DELETE FROM group_history WHERE chat_id = ? AND EXISTS (SELECT 1 FROM group_history_state WHERE chat_id = ? AND expires_at <= ?)"
-    ).bind(chatId, chatId, now));
-    if (legacy.length) {
-      // One JSON parameter avoids D1's SQL variable limit and large batches.
-      statements.push(db.prepare(
-        "INSERT INTO group_history (chat_id,entry_key,name,text,date,timestamp) SELECT ?, 'legacy:' || j.key, CAST(COALESCE(json_extract(j.value,'$.name'),'Участник') AS TEXT), CAST(COALESCE(json_extract(j.value,'$.text'),'') AS TEXT), CAST(COALESCE(json_extract(j.value,'$.date'),'') AS TEXT), CAST(COALESCE(json_extract(j.value,'$.timestamp'),0) AS INTEGER) FROM json_each(?) j WHERE NOT EXISTS (SELECT 1 FROM group_history_state WHERE chat_id = ?) ORDER BY CAST(j.key AS INTEGER) ON CONFLICT(chat_id,entry_key) DO NOTHING"
-      ).bind(chatId, JSON.stringify(legacy), chatId));
-    }
-    statements.push(db.prepare(
-      "INSERT INTO group_history (chat_id,entry_key,name,text,date,timestamp) VALUES (?,?,?,?,?,?) ON CONFLICT(chat_id,entry_key) DO NOTHING"
-    ).bind(chatId, "message:" + message.message_id, name, String(message.text || "").slice(0,1500), date, timestamp));
-    statements.push(db.prepare(
-      "INSERT INTO group_history_state (chat_id,expires_at) VALUES (?,?) ON CONFLICT(chat_id) DO UPDATE SET expires_at = MAX(expires_at, excluded.expires_at)"
-    ).bind(chatId, now + GROUP_HISTORY_TTL_MS));
-    statements.push(db.prepare(
-      "DELETE FROM group_history WHERE chat_id = ? AND id NOT IN (SELECT id FROM group_history WHERE chat_id = ? ORDER BY id DESC LIMIT 200)"
-    ).bind(chatId,chatId));
-    const results = await db.batch(statements);
-    if (results.length !== statements.length || results.some(r => r.success !== true)) throw new Error("D1 group history batch failed");
-    if (message.chat.type === "group" || message.chat.type === "supergroup") {
+      "INSERT INTO group_history (chat_id,entry_key,name,text,date,timestamp) SELECT ?, 'legacy:' || j.key, CAST(COALESCE(json_extract(j.value,'$.name'),'Участник') AS TEXT), CAST(COALESCE(json_extract(j.value,'$.text'),'') AS TEXT), CAST(COALESCE(json_extract(j.value,'$.date'),'') AS TEXT), CAST(COALESCE(json_extract(j.value,'$.timestamp'),0) AS INTEGER) FROM json_each(?) j WHERE NOT EXISTS (SELECT 1 FROM group_history_state WHERE chat_id = ?) AND " + unclaimed + " ORDER BY CAST(j.key AS INTEGER) ON CONFLICT(chat_id,entry_key) DO NOTHING"
+    ).bind(chatId, JSON.stringify(legacy), chatId, updateId));
+  }
+  statements.push(db.prepare(
+    "INSERT INTO group_history (chat_id,entry_key,name,text,date,timestamp) SELECT ?,?,?,?,?,? WHERE " + unclaimed + " ON CONFLICT(chat_id,entry_key) DO NOTHING"
+  ).bind(chatId, "message:" + message.message_id, name, String(message.text || "").slice(0,1500), date, timestamp, updateId));
+  statements.push(db.prepare(
+    "INSERT INTO group_history_state (chat_id,expires_at) SELECT ?,? WHERE " + unclaimed + " ON CONFLICT(chat_id) DO UPDATE SET expires_at = MAX(expires_at, excluded.expires_at)"
+  ).bind(chatId, now + GROUP_HISTORY_TTL_MS, updateId));
+  statements.push(db.prepare(
+    "DELETE FROM group_history WHERE chat_id = ? AND id NOT IN (SELECT id FROM group_history WHERE chat_id = ? ORDER BY id DESC LIMIT 200) AND " + unclaimed
+  ).bind(chatId, chatId, updateId));
+  statements.push(db.prepare(
+    "INSERT INTO telegram_updates (update_id, received_at) VALUES (?,?) ON CONFLICT(update_id) DO NOTHING"
+  ).bind(updateId, now));
+  const results = await db.batch(statements);
+  const changes = results.at(-1)?.meta?.changes;
+  if (results.length !== statements.length || results.some(r => r.success !== true) || (changes !== 0 && changes !== 1)) throw new Error("D1 group history batch failed");
+  if (changes === 0) return false;
+  // Group registry is still KV; failure must not undo the committed claim.
+  if (message.chat.type === "group" || message.chat.type === "supergroup") {
+    try {
       const key = `registered_group:${chatId}`;
       const title = message.chat.title || "Групповой чат";
       const existing = await env.CHAT_HISTORY.get(key, "json");
-      if (!existing || existing.title !== title) {
-        await env.CHAT_HISTORY.put(key, JSON.stringify({chatId:message.chat.id,title}));
-      }
-    }
-  } catch (_) {
-    console.error("Chat history save error");
+      if (!existing || existing.title !== title) await env.CHAT_HISTORY.put(key, JSON.stringify({chatId:message.chat.id,title}));
+    } catch (_) { console.error("Group registration failed"); }
   }
+  return true;
 }
 
 async function getStoredGroupHistory(env, chatId, limit = 200) {
   const state = await groupHistoryState(env, chatId);
-  if (!state) return (await legacyGroupHistory(env, chatId)).slice(-limit);
-  if (state.expires_at <= Date.now()) return [];
+  if (!state) {
+    const legacy = await legacyGroupHistory(env, chatId);
+    // A concurrent first write may have completed while KV was being read.
+    if (!(await groupHistoryState(env, chatId))) return legacy.slice(-limit);
+  }
   const result = await env.BAD_VESTI_DB.prepare(
-    "SELECT name,text,date,timestamp FROM group_history WHERE chat_id = ? ORDER BY id DESC LIMIT ?"
-  ).bind(String(chatId),limit).all();
+    "SELECT h.name,h.text,h.date,h.timestamp FROM group_history h JOIN group_history_state s ON s.chat_id=h.chat_id WHERE h.chat_id = ? AND s.expires_at > ? ORDER BY h.id DESC LIMIT ?"
+  ).bind(String(chatId),Date.now(),limit).all();
   if (result.success !== true || !Array.isArray(result.results)) throw new Error("D1 group history read failed");
   return result.results.reverse();
 }
@@ -1264,7 +1271,13 @@ export default {
     // Claim before metrics, KV, callbacks or external API calls.
     // Once claimed, never automatically release it: an external send may have succeeded.
     try {
-      if (!(await claimTelegramUpdate(env, update.update_id))) return new Response("OK");
+      const m = update.message;
+      const storeGroup = !update.callback_query && m?.chat && m.chat.type !== "private" &&
+        typeof m.text === "string" && m.text && !m.from?.is_bot && !m.text.trim().startsWith("/");
+      const claimed = storeGroup
+        ? await saveChatMessage(env, m, update.update_id)
+        : await claimTelegramUpdate(env, update.update_id);
+      if (!claimed) return new Response("OK");
     } catch (_) {
       console.error("D1 update registration failed");
       return new Response("Temporarily unavailable", {status:503});
@@ -1350,16 +1363,7 @@ export default {
       const isReply =
         message.reply_to_message?.from?.id === bot.id;
 
-      // Сохраняем обычные сообщения группы для /vesti.
-      // Команды и сообщения ботов в историю не попадают.
-
-      if (
-        !isPrivate &&
-        !command &&
-        !text.startsWith("/")
-      ) {
-        await saveChatMessage(env, message);
-      }
+      // Group history was committed atomically with the update claim above.
 
       const isNameCall = NAME_CALL.test(text);
 
