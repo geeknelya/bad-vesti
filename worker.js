@@ -114,7 +114,7 @@ async function getBotInfo(env) {
   if (!botInfoPromise) {
     botInfoPromise = (async () => {
       const response = await fetch(
-        `${TELEGRAM_API}/bot${env.BOT_TOKEN}/getMe`
+        `${TELEGRAM_API}/bot${env.BOT_TOKEN}/getMe`, {signal:AbortSignal.timeout(8000)}
       );
 
       const data = await response.json();
@@ -151,6 +151,7 @@ async function sendTelegram(env, chatId, text, replyTo) {
     `${TELEGRAM_API}/bot${env.BOT_TOKEN}/sendMessage`,
     {
       method: "POST",
+      signal: AbortSignal.timeout(10000),
       headers: {
         "Content-Type": "application/json"
       },
@@ -173,6 +174,7 @@ async function sendTelegram(env, chatId, text, replyTo) {
     recordMetric(env,"telegram_sent");
     return data;
   } catch (error) {
+    markOperationUncertain(env);
     recordMetric(env,"telegram_error");
     throw error;
   }
@@ -193,6 +195,7 @@ async function sendTyping(env, chatId) {
       `${TELEGRAM_API}/bot${env.BOT_TOKEN}/sendChatAction`,
       {
         method: "POST",
+        signal: AbortSignal.timeout(8000),
         headers: {
           "Content-Type": "application/json"
         },
@@ -324,6 +327,45 @@ async function requireHistoryGate(env, gate) {
     throw new Error("History writer paused or generation changed");
   }
   return current;
+}
+
+// Durable admission records cover the entire invocation, including effects
+// after the history transaction. Uncertain writes are never auto-cleared.
+const OPERATION_TRACKER = Symbol("operation tracker");
+function markOperationUncertain(env) {
+  if (env[OPERATION_TRACKER]) env[OPERATION_TRACKER].uncertain = true;
+}
+
+async function admitOperation(env, kind, gate) {
+  const operation = {id:crypto.randomUUID(), gate, uncertain:false};
+  const result = await env.BAD_VESTI_DB.prepare(
+    "INSERT INTO group_history_operations(operation_id,generation,kind,started_at) SELECT ?,?,?,? WHERE " + HISTORY_WRITE_GATE
+  ).bind(operation.id, gate.generation, kind, Date.now(), ...historyGateParams(gate)).run();
+  if (result?.success !== true || result.meta?.changes !== 1) throw new Error("Operation admission denied");
+  // Binding methods must be called on the original KV namespace.
+  const kv = env.CHAT_HISTORY;
+  operation.env = {...env, [OPERATION_TRACKER]:operation};
+  if (kv) operation.env.CHAT_HISTORY = {
+    get: (...args) => kv.get(...args),
+    async put(...args) {
+      try { return await kv.put(...args); }
+      catch (error) { operation.uncertain = true; throw error; }
+    }
+  };
+  return operation;
+}
+
+async function finishOperation(env, operation) {
+  try {
+    const query = operation.uncertain
+      ? "UPDATE group_history_operations SET uncertain=1 WHERE operation_id=? AND generation=?"
+      : "DELETE FROM group_history_operations WHERE operation_id=? AND generation=?";
+    const result = await env.BAD_VESTI_DB.prepare(query).bind(operation.id, operation.gate.generation).run();
+    if (result?.success !== true || result.meta?.changes !== 1) throw new Error("Operation completion not confirmed");
+  } catch (_) {
+    // A stranded record blocks cutover. No TTL or automatic deletion.
+    console.error("Operation completion uncertain");
+  }
 }
 
 async function saveChatMessage(env, message, updateId, gate) {
@@ -1099,13 +1141,18 @@ async function adminReport(env, chatId, fresh = false) {
 }
 
 async function diagnosticTelegram(env, method, body) {
-  const response = await fetch(TELEGRAM_API + "/bot" + env.BOT_TOKEN + "/" + method, {
-    method: "POST", headers: {"Content-Type":"application/json"},
-    body: JSON.stringify(body || {}), signal: AbortSignal.timeout(8000)
-  });
-  const result = await response.json();
-  if (!response.ok || !result.ok) throw Error("Telegram HTTP " + response.status);
-  return result.result;
+  try {
+    const response = await fetch(TELEGRAM_API + "/bot" + env.BOT_TOKEN + "/" + method, {
+      method: "POST", headers: {"Content-Type":"application/json"},
+      body: JSON.stringify(body || {}), signal: AbortSignal.timeout(8000)
+    });
+    const result = await response.json();
+    if (!response.ok || !result.ok) throw Error("Telegram HTTP " + response.status);
+    return result.result;
+  } catch (error) {
+    if (method !== "getMe" && method !== "getWebhookInfo") markOperationUncertain(env);
+    throw error;
+  }
 }
 
 async function checkHealth(env, allowRepair = false) {
@@ -1219,14 +1266,26 @@ async function cleanupTelegramUpdates(env, gate) {
 export default {
   async scheduled(controller, env, ctx) {
     console.log("Cron triggered:", controller.cron);
-    let gate;
+    if (controller.cron !== HEALTH_CRON && controller.cron !== "0 18 * * *") {
+      console.warn("Unknown cron; ignored", controller.cron); return;
+    }
+    let operation;
     try {
-      gate = await groupHistoryReady(env);
-      if (!gate) { console.warn("History cutover paused; cron skipped"); return; }
-    } catch (_) { console.error("History cutover state unavailable; cron skipped"); return; }
-    if (controller.cron === HEALTH_CRON) ctx.waitUntil(Promise.all([runHealth(env), cleanupTelegramUpdates(env, gate), cleanupGroupHistory(env, gate)]));
-    else if (controller.cron === "0 18 * * *") ctx.waitUntil(runDailyVesti(env));
-    else console.warn("Unknown cron; ignored", controller.cron);
+      const gate = await requireHistoryGate(env);
+      operation = await admitOperation(env, "cron", gate);
+    } catch (_) { console.warn("History admission closed; cron skipped"); return; }
+    env = operation.env;
+    ctx.waitUntil((async () => {
+      try {
+        const jobs = controller.cron === HEALTH_CRON
+          ? [runHealth(env), cleanupTelegramUpdates(env, operation.gate), cleanupGroupHistory(env, operation.gate)]
+          : [runDailyVesti(env)];
+        // Wait for ALL branches even when one rejects.
+        const outcomes = await Promise.allSettled(jobs);
+        if (outcomes.some(item => item.status === "rejected")) markOperationUncertain(env);
+      } catch (_) { markOperationUncertain(env); }
+      finally { await finishOperation(env, operation); }
+    })());
   },
 
   async fetch(request, env) {
@@ -1265,10 +1324,20 @@ export default {
       return new Response("Invalid update_id", {status:400});
     }
 
+    let operation;
+    try {
+      const gate = await requireHistoryGate(env);
+      operation = await admitOperation(env, "webhook", gate);
+    } catch (_) {
+      console.error("Webhook admission unavailable");
+      return new Response("Temporarily unavailable", {status:503});
+    }
+    env = operation.env;
+    try {
     // Claim before metrics, KV, callbacks or external API calls.
     // Once claimed, never automatically release it: an external send may have succeeded.
     try {
-      const gate = await requireHistoryGate(env);
+      const gate = operation.gate;
       const m = update.message;
       const storeGroup = !update.callback_query && m?.chat && m.chat.type !== "private" &&
         typeof m.text === "string" && m.text && !m.from?.is_bot && !m.text.trim().startsWith("/");
@@ -1473,5 +1542,9 @@ export default {
     }
 
     return new Response("OK");
+    } catch (error) {
+      markOperationUncertain(env);
+      throw error;
+    } finally { await finishOperation(env, operation); }
   }
 };

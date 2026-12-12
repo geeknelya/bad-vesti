@@ -11,6 +11,8 @@ db.exec(fs.readFileSync(new URL('../migrations/0002_group_history.sql',import.me
 db.prepare('INSERT INTO group_history_control(singleton,snapshot_id,ready) VALUES (1,?,1)').run('a'.repeat(64));
 let mode = 'ok', calls = 0, writes = 0, sends = 0, metrics = 0, checks = 0;
 const binding = {prepare(query){return {bind(...args){return {async first(){return db.prepare(query).get(...args)??null;},async run(){
+  // Fault injection here targets claims/cleanup, not the admission journal.
+  if(query.includes('group_history_operations')) return {success:true,meta:{changes:Number(db.prepare(query).run(...args).changes)}};
   calls++;
   if(mode === 'throw') throw Error('synthetic unavailable');
   if(mode === 'bad') return {success:false,meta:{changes:0}};

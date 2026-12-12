@@ -24,3 +24,13 @@ CREATE TABLE IF NOT EXISTS group_history_control (
   ready INTEGER NOT NULL CHECK (ready IN (0,1)),
   generation INTEGER NOT NULL DEFAULT 0 CHECK (generation >= 0)
 );
+
+-- No message text, chat ID or user ID. No automatic expiry: uncertain
+-- operations must be reconciled before a migration can proceed.
+CREATE TABLE IF NOT EXISTS group_history_operations (
+  operation_id TEXT PRIMARY KEY NOT NULL,
+  generation INTEGER NOT NULL CHECK (generation >= 0),
+  kind TEXT NOT NULL CHECK (kind IN ('webhook','cron')),
+  started_at INTEGER NOT NULL,
+  uncertain INTEGER NOT NULL DEFAULT 0 CHECK (uncertain IN (0,1))
+);
