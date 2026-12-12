@@ -30,11 +30,65 @@ export function createD1HistoryClient({accountId,databaseId,token,fetchImpl=glob
 }
 
 async function control(client) {
-  const {rows}=await client.query('SELECT snapshot_id,ready FROM group_history_control WHERE singleton=1');
+  const {rows}=await client.query('SELECT snapshot_id,ready,generation FROM group_history_control WHERE singleton=1');
   requireThat(rows.length<=1,'Invalid D1 cutover state');
   const row=rows[0];
-  if(row) requireThat(validHash(row.snapshot_id)&&(row.ready===0||row.ready===1),'Invalid D1 cutover state');
+  if(row) requireThat(validHash(row.snapshot_id)&&(row.ready===0||row.ready===1)&&Number.isSafeInteger(row.generation)&&row.generation>=0,'Invalid D1 cutover state');
   return row??null;
+}
+
+const validGeneration=value=>Number.isSafeInteger(value)&&value>=0;
+const sameControl=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+
+async function operationCounts(client) {
+  const {rows}=await client.query('SELECT count(*) AS pending, COALESCE(sum(uncertain),0) AS uncertain FROM group_history_operations');
+  const row=rows[0];
+  requireThat(rows.length===1&&Number.isSafeInteger(row?.pending)&&row.pending>=0&&Number.isSafeInteger(row.uncertain)&&row.uncertain>=0&&row.uncertain<=row.pending,'Invalid operation journal');
+  return row;
+}
+
+async function requireDrained(client) {
+  const counts=await operationCounts(client);
+  requireThat(counts.pending===0,'Unfinished or uncertain operations; migration blocked');
+}
+
+// Read-only status; no message text or identifiers are returned.
+export async function getCutoverStatus(client) {
+  const state=await control(client);
+  const counts=await operationCounts(client);
+  const after=await control(client);
+  requireThat(sameControl(state,after),'Cutover state changed; retry status');
+  return {state,...counts,drained:state?.ready===0&&counts.pending===0};
+}
+
+// Closing admission is atomic, but does NOT wait for running operations.
+export async function pauseD1History(client,{confirmPause=false,expectedGeneration,expectedSnapshotId}={}) {
+  requireThat(confirmPause===true&&validGeneration(expectedGeneration)&&validHash(expectedSnapshotId),'Explicit pause approval and expected state required');
+  const state=await control(client);
+  requireThat(state&&state.generation===expectedGeneration&&state.snapshot_id===expectedSnapshotId,'D1 control changed');
+  if(state.ready===1) {
+    const result=await client.query('UPDATE group_history_control SET ready=0 WHERE singleton=1 AND ready=1 AND generation=? AND snapshot_id=?',[expectedGeneration,expectedSnapshotId]);
+    requireThat(result.changes===1,'D1 pause CAS failed');
+  }
+  const status=await getCutoverStatus(client);
+  requireThat(status.state?.ready===0&&status.state.generation===expectedGeneration&&status.state.snapshot_id===expectedSnapshotId,'D1 pause not confirmed');
+  return status;
+}
+
+// Exactly one exclusive operator; never use concurrent admin imports.
+// External/legacy writers must be independently stopped and drained.
+// Reverify actual content, then atomically compare state and empty journal.
+export async function activateD1History(client,{confirmFrozen=false,confirmExclusive=false,confirmActivation=false,expectedGeneration,expectedSnapshotId,approvedSnapshotId}={}) {
+  requireThat(confirmFrozen===true&&confirmExclusive===true&&confirmActivation===true&&validGeneration(expectedGeneration)&&expectedGeneration<Number.MAX_SAFE_INTEGER&&validHash(expectedSnapshotId)&&validHash(approvedSnapshotId),'Explicit activation approvals and expected state required');
+  const before=await control(client);
+  requireThat(before?.ready===0&&before.generation===expectedGeneration&&before.snapshot_id===expectedSnapshotId,'D1 control changed or not paused');
+  const snapshot=await exportD1History(client,{confirmFrozen:true});
+  requireThat(snapshot.snapshotId===approvedSnapshotId,'Actual D1 snapshot differs from approval');
+  const result=await client.query('UPDATE group_history_control SET ready=1,generation=generation+1,snapshot_id=? WHERE singleton=1 AND ready=0 AND generation=? AND snapshot_id=? AND NOT EXISTS (SELECT 1 FROM group_history_operations)',[approvedSnapshotId,expectedGeneration,expectedSnapshotId]);
+  requireThat(result.changes===1,'D1 activation CAS failed; inspect state before retrying');
+  const state=await control(client);
+  requireThat(state?.ready===1&&state.generation===expectedGeneration+1&&state.snapshot_id===approvedSnapshotId,'Activation not confirmed; inspect state');
+  return {ready:true,generation:state.generation,snapshotId:state.snapshot_id};
 }
 
 // A read is only meaningful with ALL writers stopped and drained.
@@ -43,6 +97,7 @@ export async function exportD1History(client,{confirmFrozen=false}={}) {
   requireThat(confirmFrozen===true,'Frozen and drained writers required');
   const before=await control(client);
   requireThat(before?.ready!==1,'D1 history is active');
+  await requireDrained(client);
   const groups=[];
   let cursor='';
   while(true) {
@@ -58,8 +113,9 @@ export async function exportD1History(client,{confirmFrozen=false}={}) {
   }
   const orphan=await client.query('SELECT 1 FROM group_history h LEFT JOIN group_history_state s ON s.chat_id=h.chat_id WHERE s.chat_id IS NULL LIMIT 1');
   requireThat(orphan.rows.length===0,'Orphan D1 history rows');
+  await requireDrained(client);
   const after=await control(client);
-  requireThat(JSON.stringify(before)===JSON.stringify(after),'D1 cutover state changed during export');
+  requireThat(sameControl(before,after),'D1 cutover state changed during export');
   return prepareSnapshot({inventory:groups.map(g=>g.chatId),groups});
 }
 
@@ -93,16 +149,16 @@ export async function importD1History(client,input,{confirmFrozen=false,approved
     const expected=snapshot.groups.find(g=>g.chatId===group.chatId);
     requireThat(group.expiresAt===expected.expiresAt&&group.history.length<=expected.history.length&&JSON.stringify(group.history)===JSON.stringify(expected.history.slice(0,group.history.length)),'Staged history conflicts with approved snapshot');
   }
-  const guard='EXISTS (SELECT 1 FROM group_history_control WHERE singleton=1 AND ready=0 AND snapshot_id=?)';
+  const guard='EXISTS (SELECT 1 FROM group_history_control WHERE singleton=1 AND ready=0 AND snapshot_id=? AND generation=?) AND NOT EXISTS (SELECT 1 FROM group_history_operations)';
   for(const group of snapshot.groups) {
-    await client.query('INSERT INTO group_history_state(chat_id,expires_at) SELECT ?,? WHERE '+guard+' ON CONFLICT(chat_id) DO NOTHING',[group.chatId,group.expiresAt,snapshot.snapshotId]);
+    await client.query('INSERT INTO group_history_state(chat_id,expires_at) SELECT ?,? WHERE '+guard+' ON CONFLICT(chat_id) DO NOTHING',[group.chatId,group.expiresAt,snapshot.snapshotId,stage.generation]);
     if(group.history.length) {
-      await client.query("INSERT INTO group_history(chat_id,entry_key,name,text,date,timestamp) SELECT ?, 'legacy:'||j.key, json_extract(j.value,'$.name'), json_extract(j.value,'$.text'), json_extract(j.value,'$.date'), json_extract(j.value,'$.timestamp') FROM json_each(?) j WHERE "+guard+" AND EXISTS (SELECT 1 FROM group_history_state WHERE chat_id=?) ORDER BY CAST(j.key AS INTEGER) ON CONFLICT(chat_id,entry_key) DO NOTHING",[group.chatId,JSON.stringify(group.history),snapshot.snapshotId,group.chatId]);
+      await client.query("INSERT INTO group_history(chat_id,entry_key,name,text,date,timestamp) SELECT ?, 'legacy:'||j.key, json_extract(j.value,'$.name'), json_extract(j.value,'$.text'), json_extract(j.value,'$.date'), json_extract(j.value,'$.timestamp') FROM json_each(?) j WHERE "+guard+" AND EXISTS (SELECT 1 FROM group_history_state WHERE chat_id=?) ORDER BY CAST(j.key AS INTEGER) ON CONFLICT(chat_id,entry_key) DO NOTHING",[group.chatId,JSON.stringify(group.history),snapshot.snapshotId,stage.generation,group.chatId]);
     }
   }
   const verified=await exportD1History(client,{confirmFrozen:true});
   const final=await control(client);
-  requireThat(final?.ready===0&&final.snapshot_id===snapshot.snapshotId&&verified.snapshotId===snapshot.snapshotId,'D1 verification failed; leave processing disabled');
+  requireThat(final?.ready===0&&final.generation===stage.generation&&final.snapshot_id===snapshot.snapshotId&&verified.snapshotId===snapshot.snapshotId,'D1 verification failed; leave processing disabled');
   return {snapshotId:verified.snapshotId,groups:verified.groups.length,rows:verified.groups.reduce((n,g)=>n+g.history.length,0),ready:false};
 }
 
@@ -129,22 +185,22 @@ export async function replaceD1History(client,input,{confirmFrozen=false,approve
     groups.push({chatId:previous.chatId,expiresAt:previous.expiresAt,history:[]});
   }
   const expected=prepareSnapshot({inventory:groups.map(g=>g.chatId),groups});
-  const guard='EXISTS (SELECT 1 FROM group_history_control WHERE singleton=1 AND ready=0 AND snapshot_id=?)';
+  const guard='EXISTS (SELECT 1 FROM group_history_control WHERE singleton=1 AND ready=0 AND snapshot_id=? AND generation=?) AND NOT EXISTS (SELECT 1 FROM group_history_operations)';
   for(const g of expected.groups) {
     const current=await control(client);
-    requireThat(current?.ready===0&&current.snapshot_id===state.snapshot_id,'D1 control changed; keep writers paused');
+    requireThat(current?.ready===0&&current.generation===state.generation&&current.snapshot_id===state.snapshot_id,'D1 control changed; keep writers paused');
     const statements=[
-      {sql:'DELETE FROM group_history WHERE chat_id=? AND '+guard,params:[g.chatId,state.snapshot_id]},
-      {sql:'INSERT INTO group_history_state(chat_id,expires_at) SELECT ?,? WHERE '+guard+' ON CONFLICT(chat_id) DO UPDATE SET expires_at=excluded.expires_at',params:[g.chatId,g.expiresAt,state.snapshot_id]},
-      {sql:"INSERT INTO group_history(chat_id,entry_key,name,text,date,timestamp) SELECT ?, 'legacy:'||j.key, json_extract(j.value,'$.name'), json_extract(j.value,'$.text'), json_extract(j.value,'$.date'), json_extract(j.value,'$.timestamp') FROM json_each(?) j WHERE "+guard+" ORDER BY CAST(j.key AS INTEGER)",params:[g.chatId,JSON.stringify(g.history),state.snapshot_id]}
+      {sql:'DELETE FROM group_history WHERE chat_id=? AND '+guard,params:[g.chatId,state.snapshot_id,state.generation]},
+      {sql:'INSERT INTO group_history_state(chat_id,expires_at) SELECT ?,? WHERE '+guard+' ON CONFLICT(chat_id) DO UPDATE SET expires_at=excluded.expires_at',params:[g.chatId,g.expiresAt,state.snapshot_id,state.generation]},
+      {sql:"INSERT INTO group_history(chat_id,entry_key,name,text,date,timestamp) SELECT ?, 'legacy:'||j.key, json_extract(j.value,'$.name'), json_extract(j.value,'$.text'), json_extract(j.value,'$.date'), json_extract(j.value,'$.timestamp') FROM json_each(?) j WHERE "+guard+" ORDER BY CAST(j.key AS INTEGER)",params:[g.chatId,JSON.stringify(g.history),state.snapshot_id,state.generation]}
     ];
     await client.batch(statements);
   }
   const verified=await exportD1History(client,{confirmFrozen:true});
   requireThat(verified.snapshotId===expected.snapshotId,'D1 replacement verification failed');
-  const changed=await client.query('UPDATE group_history_control SET snapshot_id=? WHERE singleton=1 AND ready=0 AND snapshot_id=?',[expected.snapshotId,state.snapshot_id]);
+  const changed=await client.query('UPDATE group_history_control SET snapshot_id=? WHERE singleton=1 AND ready=0 AND snapshot_id=? AND generation=? AND NOT EXISTS (SELECT 1 FROM group_history_operations)',[expected.snapshotId,state.snapshot_id,state.generation]);
   requireThat(changed.changes===1,'D1 control changed; keep writers paused');
   const final=await control(client);
-  requireThat(final?.ready===0&&final.snapshot_id===expected.snapshotId,'D1 final verification failed');
+  requireThat(final?.ready===0&&final.generation===state.generation&&final.snapshot_id===expected.snapshotId,'D1 final verification failed');
   return {snapshotId:expected.snapshotId,groups:expected.groups.length,rows:expected.groups.reduce((n,g)=>n+g.history.length,0),ready:false};
 }
