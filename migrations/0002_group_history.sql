@@ -15,3 +15,11 @@ CREATE TABLE IF NOT EXISTS group_history (
   UNIQUE(chat_id, entry_key)
 );
 CREATE INDEX IF NOT EXISTS idx_group_history_chat_order ON group_history(chat_id, id);
+
+-- No ready row on installation. Only an independently verified snapshot
+-- may enable D1 history. This does not authorize a production deployment.
+CREATE TABLE IF NOT EXISTS group_history_control (
+  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+  snapshot_id TEXT NOT NULL,
+  ready INTEGER NOT NULL CHECK (ready IN (0,1))
+);
