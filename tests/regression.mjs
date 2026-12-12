@@ -178,4 +178,101 @@ check('claims survive both switches and suppress old replay',(await versionReq(m
 check('legacy KV history never read or overwritten',legacyReads===0&&legacyWrites===0&&records.get(legacyKey).value===legacyBefore);
 check('both versions leave journal empty after successful processing',pendingOps()===0);
 rollbackSql.close();
+
+// Real scheduled timestamps and independent SQLite fixtures. All external
+// calls are mocked; no production IDs, tokens, or messages.
+const eveningStart=Date.parse('2026-12-12T18:00:00Z');
+let eveningClock=eveningStart;
+class EveningDate extends Date {
+ constructor(...args){super(...(args.length?args:[eveningClock]));}
+ static now(){return eveningClock;}
+}
+function eveningFixture(n){
+ const {sql:database,db:binding}=makeLocalD1();
+ database.prepare('INSERT INTO group_history_control(singleton,snapshot_id,ready,generation) VALUES (1,?,1,1)').run('c'.repeat(64));
+ const state=database.prepare('INSERT INTO group_history_state VALUES (?,?)');
+ const row=database.prepare('INSERT INTO group_history(chat_id,entry_key,name,text,date,timestamp) VALUES (?,?,?,?,?,?)');
+ const keys=new Map(),deliveries=[],prompts=[];
+ let queries=0,external=0,failSend=false,failGenerate=false;
+ for(let i=1;i<=n;i++){
+  const id=String(-10000-i);
+  state.run(id,eveningStart+7*86400000);
+  row.run(id,'old','Test','OLD_'+i,'old',eveningStart-86400000);
+  row.run(id,'current','Test','CURRENT_'+i+'_END','today',eveningStart-1000);
+ }
+ const counted={prepare(q){const stmt=binding.prepare(q);return {bind(...args){const bound=stmt.bind(...args);return {
+  async first(){queries++;return bound.first();},
+  async run(){queries++;return bound.run();},
+  async all(){queries++;return bound.all();}
+ };}};}};
+ const fetchMock=async(url,opts={})=>{
+  external++;
+  if(url.includes(':generateContent')){
+   const prompt=JSON.parse(opts.body).contents[0].parts[0].text;prompts.push(prompt);
+   if(failGenerate){failGenerate=false;return fail(503,'synthetic generation failure');}
+   return {ok:true,status:200,json:async()=>({candidates:[{content:{parts:[{text:'Synthetic evening'}]}}]})};
+  }
+  if(url.includes('generativelanguage.googleapis.com'))return {ok:true,status:200,json:async()=>({name:'models/synthetic'})};
+  if(url.endsWith('/getMe'))return ok({id:99,username:'Test_bot'});
+  if(url.endsWith('/getWebhookInfo'))return ok({url:'https://example.invalid/',pending_update_count:0});
+  if(url.endsWith('/sendMessage')){
+   const body=JSON.parse(opts.body);deliveries.push(body);
+   if(failSend){failSend=false;throw Error('synthetic lost delivery acknowledgment');}
+   return ok({message_id:deliveries.length});
+  }
+  throw Error('Unexpected mocked endpoint');
+ };
+ const makeWorker=()=>new Function('fetch','console','Date',source.replace('export default {','const worker = {')+'\nreturn worker;')(fetchMock,{log(){},warn(){},error(){}},EveningDate);
+ const instance=makeWorker(),second=makeWorker();
+ const fixtureEnv={BOT_TOKEN:'synthetic',GEMINI_API_KEY:'synthetic',WEBHOOK_SECRET:'synthetic',BAD_VESTI_DB:counted,CHAT_HISTORY:{
+  async get(k,type){const v=keys.get(k)??null;return type==='json'&&v!==null?JSON.parse(v):v;},
+  async put(k,v){keys.set(k,v);}
+ }};
+ const tick=async(cron,scheduledTime=eveningClock,worker=instance)=>{
+  const jobs=[];await worker.scheduled({cron,scheduledTime},fixtureEnv,{waitUntil(p){jobs.push(p);}});await Promise.all(jobs);
+ };
+ return {database,keys,deliveries,prompts,instance,second,tick,counts:()=>({queries,external}),reset(){queries=external=0;},failSend(){failSend=true;},failGenerate(){failGenerate=true;}};
+}
+for(const n of [1,2,10,25,50,100]){
+ eveningClock=eveningStart;
+ const e=eveningFixture(n);
+ try{
+  await e.tick('0 18 * * *');
+  check('evening first batch bounded for '+n+' groups',e.deliveries.length===Math.min(n,10)&&e.counts().queries<=50&&e.counts().external<=50);
+  let bounded=true;
+  for(let i=1;i<Math.ceil(n/10);i++){
+   eveningClock=eveningStart+i*15*60000;e.reset();
+   await e.tick('*/15 * * * *');
+   bounded&&=e.counts().queries<=50&&e.counts().external<=50;
+  }
+  check('evening continuation completes '+n+' groups without duplicate delivery',bounded&&e.deliveries.length===n&&new Set(e.deliveries.map(d=>d.chat_id)).size===n);
+  check('evening history isolated and filtered by Moscow date for '+n+' groups',e.prompts.length===n&&e.prompts.every(p=>!p.includes('OLD_')&&(p.match(/CURRENT_\d+_END/g)||[]).length===1)&&e.database.prepare("SELECT count(*) n FROM daily_vesti_attempts WHERE status='sent'").get().n===n);
+ }finally{e.database.close();}
+}
+eveningClock=eveningStart;
+const evening=eveningFixture(2);
+try{
+ await Promise.all([evening.tick('0 18 * * *'),evening.tick('*/15 * * * *',eveningClock,evening.second)]);
+ check('simultaneous evening and health cron deduplicate per group',evening.deliveries.length===2&&new Set(evening.deliveries.map(d=>d.chat_id)).size===2);
+ await evening.tick('0 18 * * *');
+ check('evening repeat does not call Gemini again',evening.prompts.length===2);
+}finally{evening.database.close();}
+const faults=eveningFixture(2);
+try{
+ faults.failSend();await faults.tick('0 18 * * *');
+ check('ambiguous delivery does not prevent other group',faults.deliveries.length===2&&faults.database.prepare("SELECT count(*) n FROM daily_vesti_attempts WHERE status='sent'").get().n===1);
+ check('ambiguous send retains uncertain operation record',faults.database.prepare('SELECT count(*) n FROM group_history_operations WHERE uncertain=1').get().n===1);
+ await faults.tick('*/15 * * * *');
+ check('ambiguous send is not automatically repeated',faults.deliveries.length===2&&faults.prompts.length===2);
+}finally{faults.database.close();}
+const schedule=eveningFixture(2);
+try{
+ eveningClock=eveningStart-15*60000;await schedule.tick('*/15 * * * *');
+ check('no evening generation before 21 Moscow',schedule.prompts.length===0);
+ eveningClock=eveningStart+3*3600000;await schedule.tick('0 18 * * *',eveningStart);
+ check('stale daily trigger cannot send after Moscow midnight',schedule.prompts.length===0);
+ eveningClock=eveningStart;schedule.database.exec('UPDATE group_history_control SET ready=0');
+ await schedule.tick('0 18 * * *');
+ check('paused evening cron creates no claims or external sends',schedule.deliveries.length===0&&schedule.database.prepare('SELECT count(*) n FROM daily_vesti_attempts').get().n===0);
+}finally{schedule.database.close();}
 console.log(`\n${passed}/${passed} local mock checks passed. Expected synthetic error logs: ${errors.length}. No network calls. No production changes.`);
