@@ -366,12 +366,7 @@ async function getStoredGroupHistory(env, chatId, limit = 200) {
 }
 
 async function getChatHistory(env, chatId) {
-  try {
-    return await getStoredGroupHistory(env, chatId, 50);
-  } catch (_) {
-    console.error("Chat history read error");
-    return [];
-  }
+  return getStoredGroupHistory(env, chatId, 50);
 }
 
 async function cleanupGroupHistory(env) {
@@ -443,26 +438,15 @@ function getMoscowDateFromTimestamp(timestamp) {
   return `${values.year}-${values.month}-${values.day}`;
 }
 
+// The transactional history state is the authoritative inventory of
+// active groups, even if a best-effort KV registry update failed.
+// Persistent KV registry writes are retained for old-version rollback.
 async function getRegisteredGroups(env) {
-  const groups = [];
-  let cursor;
-
-  do {
-    const result = await env.CHAT_HISTORY.list({
-      prefix: "registered_group:",
-      cursor,
-      limit: 100
-    });
-
-    for (const item of result.keys) {
-      const group = await env.CHAT_HISTORY.get(item.name, "json");
-      if (group?.chatId) groups.push(group);
-    }
-
-    cursor = result.list_complete ? undefined : result.cursor;
-  } while (cursor);
-
-  return groups;
+  const result = await env.BAD_VESTI_DB.prepare(
+    "SELECT chat_id FROM group_history_state WHERE expires_at > ? ORDER BY chat_id"
+  ).bind(Date.now()).all();
+  if (result.success !== true || !Array.isArray(result.results)) throw new Error("D1 group inventory unavailable");
+  return result.results.map(row => ({chatId: Number(row.chat_id)}));
 }
 
 async function sendAutomaticVesti(env, group) {
@@ -511,8 +495,10 @@ async function sendAutomaticVesti(env, group) {
 async function runDailyVesti(env) {
   console.log("Starting daily Vesti");
 
-  const groups = await getRegisteredGroups(env);
-  console.log("Registered groups:", groups.length);
+  let groups;
+  try { groups = await getRegisteredGroups(env); }
+  catch (_) { console.error("Daily Vesti group inventory unavailable"); return; }
+  console.log("Active history groups:", groups.length);
 
   for (const group of groups) {
     try {
@@ -1409,10 +1395,14 @@ export default {
       let dialogue;
 
       if (isVestiCommand) {
-        const chatHistory = await getChatHistory(
-          env,
-          chatId
-        );
+        let chatHistory;
+        try {
+          chatHistory = await getChatHistory(env, chatId);
+        } catch (_) {
+          console.error("Manual Vesti history unavailable");
+          await sendTelegram(env, chatId, "История переписки временно недоступна. Попробуй чуть позже.", message.message_id);
+          return new Response("OK");
+        }
 
         prompt = buildVestiPrompt(
           chatHistory,
