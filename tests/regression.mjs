@@ -143,4 +143,39 @@ check('retry after failed group batch stores one message',(await req(fixed)).sta
 const retrySnapshot=securitySnapshot();
 check('duplicate group webhook has no additional effects',(await req(fixed)).status===200&&securitySnapshot()===retrySnapshot&&sql.prepare('SELECT count(*) n FROM group_history WHERE chat_id=?').get('-9877').n===1);
 D1.prepare=originalPrepare;
+// Rehearse a behaviour rollback with two independent Worker instances and
+// one authoritative D1. Never restore or read legacy group history from KV.
+const {sql:rollbackSql,db:rollbackDB}=makeLocalD1();
+rollbackSql.prepare('INSERT INTO group_history_control(singleton,snapshot_id,ready,generation) VALUES (1,?,1,1)').run('b'.repeat(64));
+const rollbackEnv={...env,BAD_VESTI_DB:rollbackDB,AUTO_CHAT_IDS:''};
+const fallback=compiled(fakeFetch,mockConsole,{timeout(){}},MockResponse,math);
+const legacyKey='chat_messages:-9900';
+await KV.put(legacyKey,JSON.stringify([{name:'Synthetic',text:'stale KV only',date:'date',timestamp:Date.now()}]));
+const legacyBefore=records.get(legacyKey).value;
+let legacyReads=0,legacyWrites=0;
+rollbackEnv.CHAT_HISTORY={
+ async get(k,...args){if(k===legacyKey)legacyReads++;return KV.get(k,...args);},
+ async put(k,...args){if(k===legacyKey)legacyWrites++;return KV.put(k,...args);}
+};
+const versionReq=(instance,id,text)=>instance.worker.fetch({method:'POST',headers:{get:()=>env.WEBHOOK_SECRET},json:async()=>({update_id:id,message:{chat:{id:-9900,type:'group',title:'Rollback rehearsal'},from:{id:7,first_name:'Test'},message_id:id,date:Math.floor(Date.now()/1000),text}})},rollbackEnv);
+const rollbackRows=()=>rollbackSql.prepare('SELECT entry_key,text FROM group_history WHERE chat_id=? ORDER BY id').all('-9900');
+const rollbackClaims=()=>rollbackSql.prepare('SELECT update_id FROM telegram_updates ORDER BY update_id').all().map(row=>row.update_id);
+const pendingOps=()=>rollbackSql.prepare('SELECT count(*) n FROM group_history_operations').get().n;
+check('first D1-compatible version writes message',(await versionReq(mod,910001,'before rollback')).status===200&&rollbackRows().length===1);
+rollbackSql.exec('UPDATE group_history_control SET ready=0');
+check('paused versions reject new updates without claiming',(await versionReq(mod,910002,'during pause')).status===503&&(await versionReq(fallback,910002,'during pause')).status===503&&rollbackClaims().join(',')==='910001');
+check('completed version leaves empty journal',pendingOps()===0);
+// Local fixture simulates separately approved activation; no production API.
+rollbackSql.exec('UPDATE group_history_control SET ready=1,generation=generation+1');
+check('compatible fallback consumes retried update',(await versionReq(fallback,910002,'during pause')).status===200&&rollbackRows().length===2);
+const burst=await Promise.all([versionReq(fallback,910003,'during rollback A'),versionReq(fallback,910004,'during rollback B'),versionReq(fallback,910003,'during rollback A')]);
+check('fallback preserves distinct concurrent messages and deduplicates replay',burst.every(r=>r.status===200)&&rollbackRows().length===4&&rollbackClaims().length===4);
+rollbackSql.exec('UPDATE group_history_control SET ready=0');
+check('fallback drained before forward switch',pendingOps()===0);
+rollbackSql.exec('UPDATE group_history_control SET ready=1,generation=generation+1');
+check('forward switch retains all rollback-period messages',(await versionReq(mod,910005,'after rollback')).status===200&&rollbackRows().map(r=>r.text).sort().join('|')===['after rollback','before rollback','during pause','during rollback A','during rollback B'].sort().join('|'));
+check('claims survive both switches and suppress old replay',(await versionReq(mod,910002,'during pause')).status===200&&rollbackRows().length===5&&rollbackClaims().length===5);
+check('legacy KV history never read or overwritten',legacyReads===0&&legacyWrites===0&&records.get(legacyKey).value===legacyBefore);
+check('both versions leave journal empty after successful processing',pendingOps()===0);
+rollbackSql.close();
 console.log(`\n${passed}/${passed} local mock checks passed. Expected synthetic error logs: ${errors.length}. No network calls. No production changes.`);
