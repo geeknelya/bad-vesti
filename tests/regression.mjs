@@ -8,6 +8,8 @@ import { makeLocalD1 } from './local-d1.mjs';
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const source = fs.readFileSync(path.join(root,'worker.js'),'utf8');
 const {sql,db:D1} = makeLocalD1();
+// Synthetic empty snapshot: only the test database is enabled.
+sql.prepare('INSERT INTO group_history_control VALUES (1,?,1)').run('a'.repeat(64));
 const records = new Map(), sent = [], metrics = [], calls = [], errors = [], events=[];
 let aiError=false, aiText='Тестовый ответ.', metadataError=false, telegramError=false, sendError=false, webhook='https://bad-vesti.gudkovm393.workers.dev', random=0.05;
 const ok = result => ({ok:true,status:200,json:async()=>({ok:true,result})});
