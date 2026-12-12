@@ -1180,7 +1180,9 @@ export default {
     if (
       !env.BOT_TOKEN ||
       !env.GEMINI_API_KEY ||
-      !env.CHAT_HISTORY
+      !env.CHAT_HISTORY ||
+      typeof env.WEBHOOK_SECRET !== "string" ||
+      !env.WEBHOOK_SECRET.trim()
     ) {
       console.error("Missing environment configuration");
 
@@ -1190,7 +1192,7 @@ export default {
       );
     }
 
-    if (env.WEBHOOK_SECRET && request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== env.WEBHOOK_SECRET) return new Response("Forbidden",{status:403});
+    if (request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== env.WEBHOOK_SECRET) return new Response("Forbidden",{status:403});
 
     let update;
 
