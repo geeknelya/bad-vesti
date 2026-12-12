@@ -11,7 +11,7 @@ import { createKVHistoryRestorer, restoreKVHistory } from '../scripts/cloudflare
 
 // Real SQLite + synthetic HTTP responses. Never call a remote endpoint.
 globalThis.fetch=async()=>{throw Error('Network disabled in test');};
-const {sql}=makeLocalD1();
+let {sql}=makeLocalD1();
 const accountId='a'.repeat(32),namespaceId='b'.repeat(32),databaseId='aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',token='synthetic';
 const now=Date.now(),expiry=Math.floor(now/1000)+3600;
 const message=text=>({name:'Тест',text,date:'12.12.2026',timestamp:now});
@@ -279,4 +279,31 @@ try {
  check('CLI summaries expose no message bodies or credentials',![planned,captured,backed,status,open].some(v=>JSON.stringify(v).includes('after rollback')||JSON.stringify(v).includes(token)));
 }finally{fs.rmSync(dir,{recursive:true,force:true});}
 sql.close();
+// Owner-approved fresh start: do not copy, read or delete legacy KV.
+// Use a new synthetic database with an existing deduplication claim.
+({sql}=makeLocalD1());
+sql.prepare('INSERT INTO telegram_updates VALUES (?,?)').run(42,now);
+kvData.set('zodiac:7',{value:'Телец'});
+kvData.set('dialogue:-10:7',{value:[{user:'synthetic question',bot:'synthetic answer'}]});
+kvData.set('predictions:7',{value:['synthetic prediction']});
+kvData.set('cooldown:goroskop:7',{value:now+3600000});
+const kvBefore=JSON.stringify([...kvData]);
+const callStart=calls.length;
+const fresh=prepareSnapshot({inventory:[],groups:[]});
+try {
+ const staged=await importD1History(d1,fresh,{confirmFrozen:true,approvedSnapshotId:fresh.snapshotId});
+ check('fresh start stages an empty verified snapshot without opening admission',staged.groups===0&&staged.rows===0&&staged.ready===false&&staged.snapshotId===fresh.snapshotId);
+ const freshStatus=await getCutoverStatus(d1);
+ check('fresh start is paused and drained',freshStatus.drained&&freshStatus.state.generation===0&&freshStatus.state.snapshot_id===fresh.snapshotId);
+ check('fresh start preserves pre-existing Telegram claim',!!sql.prepare('SELECT 1 FROM telegram_updates WHERE update_id=42').get());
+ const opened=await activateD1History(d1,{confirmFrozen:true,confirmExclusive:true,confirmActivation:true,expectedGeneration:0,expectedSnapshotId:fresh.snapshotId,approvedSnapshotId:fresh.snapshotId});
+ check('fresh start opens only on explicit verified activation',opened.ready&&opened.generation===1);
+ await rejects('fresh import cannot reset active D1',()=>importD1History(d1,fresh,{confirmFrozen:true,approvedSnapshotId:fresh.snapshotId}),/active/);
+ await pauseD1History(d1,{confirmPause:true,expectedGeneration:1,expectedSnapshotId:fresh.snapshotId});
+ sql.prepare('INSERT INTO group_history_state VALUES (?,?)').run('-10',now+3600000);
+ sql.prepare('INSERT INTO group_history(chat_id,entry_key,name,text,date,timestamp) VALUES (?,?,?,?,?,?)').run('-10','message:99','Test','new history','date',now);
+ await rejects('fresh import refuses to erase populated paused D1',()=>importD1History(d1,fresh,{confirmFrozen:true,approvedSnapshotId:fresh.snapshotId}),/unexpected group/);
+ check('refused fresh restart leaves new history and claims intact',sql.prepare('SELECT text FROM group_history').get().text==='new history'&&!!sql.prepare('SELECT 1 FROM telegram_updates WHERE update_id=42').get());
+ check('fresh start makes only D1 requests and leaves all legacy and personal KV untouched',calls.slice(callStart).every(c=>c.path.endsWith('/query'))&&JSON.stringify([...kvData])===kvBefore);
+}finally{sql.close();}
 console.log(checks+'/'+checks+' mocked Cloudflare history API checks passed.');
