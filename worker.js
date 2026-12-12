@@ -308,12 +308,27 @@ const GROUP_HISTORY_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 // the complete, frozen KV snapshot. Missing/disabled state fails closed.
 async function groupHistoryReady(env) {
   const row = await env.BAD_VESTI_DB.prepare(
-    "SELECT ready,snapshot_id FROM group_history_control WHERE singleton = ?"
+    "SELECT ready,snapshot_id,generation FROM group_history_control WHERE singleton = ?"
   ).bind(1).first();
-  return row?.ready === 1 && typeof row.snapshot_id === "string" && /^[a-f0-9]{64}$/.test(row.snapshot_id);
+  return row?.ready === 1 && typeof row.snapshot_id === "string" && /^[a-f0-9]{64}$/.test(row.snapshot_id) &&
+    Number.isSafeInteger(row.generation) && row.generation >= 0 ? row : null;
 }
 
-async function saveChatMessage(env, message, updateId) {
+// A gate captured before a pause must never authorize writes in a later
+// generation. Administrative activation must advance generation.
+const HISTORY_WRITE_GATE = "EXISTS (SELECT 1 FROM group_history_control WHERE singleton=1 AND ready=1 AND generation=? AND snapshot_id=?)";
+function historyGateParams(gate) { return [gate.generation, gate.snapshot_id]; }
+async function requireHistoryGate(env, gate) {
+  const current = await groupHistoryReady(env);
+  if (!current || (gate && (gate.generation !== current.generation || gate.snapshot_id !== current.snapshot_id))) {
+    throw new Error("History writer paused or generation changed");
+  }
+  return current;
+}
+
+async function saveChatMessage(env, message, updateId, gate) {
+  gate = gate || await requireHistoryGate(env);
+  const gateParams = historyGateParams(gate);
   const chatId = String(message.chat.id);
   const db = env.BAD_VESTI_DB;
   const firstName = message.from?.first_name || "Участник";
@@ -325,26 +340,29 @@ async function saveChatMessage(env, message, updateId) {
   const now = Date.now();
   // D1 batch is one transaction. Each mutation checks the update claim;
   // the claim is inserted LAST so history and claim commit or roll back together.
-  const unclaimed = "NOT EXISTS (SELECT 1 FROM telegram_updates WHERE update_id = ?)";
+  const unclaimed = "NOT EXISTS (SELECT 1 FROM telegram_updates WHERE update_id = ?) AND " + HISTORY_WRITE_GATE;
   const statements = [
-    db.prepare("DELETE FROM group_history WHERE chat_id = CASE WHEN " + unclaimed + " THEN (SELECT chat_id FROM group_history_state WHERE chat_id = ? AND expires_at <= ?) ELSE NULL END").bind(updateId, chatId, now)
+    db.prepare("DELETE FROM group_history WHERE chat_id = CASE WHEN " + unclaimed + " THEN (SELECT chat_id FROM group_history_state WHERE chat_id = ? AND expires_at <= ?) ELSE NULL END").bind(updateId, ...gateParams, chatId, now)
   ];
   statements.push(db.prepare(
     "INSERT INTO group_history (chat_id,entry_key,name,text,date,timestamp) SELECT ?,?,?,?,?,? WHERE " + unclaimed + " ON CONFLICT(chat_id,entry_key) DO NOTHING"
-  ).bind(chatId, "message:" + message.message_id, name, String(message.text || "").slice(0,1500), date, timestamp, updateId));
+  ).bind(chatId, "message:" + message.message_id, name, String(message.text || "").slice(0,1500), date, timestamp, updateId, ...gateParams));
   statements.push(db.prepare(
     "INSERT INTO group_history_state (chat_id,expires_at) SELECT ?,? WHERE " + unclaimed + " ON CONFLICT(chat_id) DO UPDATE SET expires_at = MAX(expires_at, excluded.expires_at)"
-  ).bind(chatId, now + GROUP_HISTORY_TTL_MS, updateId));
+  ).bind(chatId, now + GROUP_HISTORY_TTL_MS, updateId, ...gateParams));
   statements.push(db.prepare(
     "DELETE FROM group_history WHERE chat_id = CASE WHEN " + unclaimed + " THEN ? ELSE NULL END AND id <= (SELECT id FROM group_history WHERE chat_id = CASE WHEN " + unclaimed + " THEN ? ELSE NULL END ORDER BY id DESC LIMIT 1 OFFSET 200)"
-  ).bind(updateId, chatId, updateId, chatId));
+  ).bind(updateId, ...gateParams, chatId, updateId, ...gateParams, chatId));
   statements.push(db.prepare(
-    "INSERT INTO telegram_updates (update_id, received_at) VALUES (?,?) ON CONFLICT(update_id) DO NOTHING"
-  ).bind(updateId, now));
+    "INSERT INTO telegram_updates (update_id, received_at) SELECT ?,? WHERE " + HISTORY_WRITE_GATE + " ON CONFLICT(update_id) DO NOTHING"
+  ).bind(updateId, now, ...gateParams));
   const results = await db.batch(statements);
   const changes = results.at(-1)?.meta?.changes;
   if (results.length !== statements.length || results.some(r => r.success !== true) || (changes !== 0 && changes !== 1)) throw new Error("D1 group history batch failed");
-  if (changes === 0) return false;
+  if (changes === 0) {
+    await requireHistoryGate(env, gate);
+    return false;
+  }
   // Group registry is still KV; failure must not undo the committed claim.
   if (message.chat.type === "group" || message.chat.type === "supergroup") {
     try {
@@ -369,11 +387,12 @@ async function getChatHistory(env, chatId) {
   return getStoredGroupHistory(env, chatId, 50);
 }
 
-async function cleanupGroupHistory(env) {
+async function cleanupGroupHistory(env, gate) {
   try {
+    gate = gate || await requireHistoryGate(env);
     const result = await env.BAD_VESTI_DB.prepare(
-      "DELETE FROM group_history WHERE id IN (SELECT h.id FROM group_history h JOIN group_history_state s ON s.chat_id = h.chat_id WHERE s.expires_at <= ? LIMIT 500)"
-    ).bind(Date.now()).run();
+      "DELETE FROM group_history WHERE id IN (SELECT h.id FROM group_history h JOIN group_history_state s ON s.chat_id = h.chat_id WHERE s.expires_at <= ? LIMIT 500) AND " + HISTORY_WRITE_GATE
+    ).bind(Date.now(), ...historyGateParams(gate)).run();
     if (result?.success !== true) throw new Error("D1 history cleanup failed");
     // Keep expiry state for rollback inventory; never read legacy KV history.
   } catch (_) {
@@ -1172,22 +1191,25 @@ async function runHealth(env) {
 // Keep only update IDs and registration time (Unix milliseconds).
 const UPDATE_RETENTION_MS = 72 * 60 * 60 * 1000;
 
-async function claimTelegramUpdate(env, updateId) {
+async function claimTelegramUpdate(env, updateId, gate) {
+  gate = gate || await requireHistoryGate(env);
   const result = await env.BAD_VESTI_DB.prepare(
-    "INSERT INTO telegram_updates (update_id, received_at) VALUES (?, ?) ON CONFLICT(update_id) DO NOTHING"
-  ).bind(updateId, Date.now()).run();
+    "INSERT INTO telegram_updates (update_id, received_at) SELECT ?,? WHERE " + HISTORY_WRITE_GATE + " ON CONFLICT(update_id) DO NOTHING"
+  ).bind(updateId, Date.now(), ...historyGateParams(gate)).run();
   const changes = result?.meta?.changes;
   if (result?.success !== true || (changes !== 0 && changes !== 1)) {
     throw new Error("Unexpected D1 registration result");
   }
+  if (changes === 0) await requireHistoryGate(env, gate);
   return changes === 1;
 }
 
-async function cleanupTelegramUpdates(env) {
+async function cleanupTelegramUpdates(env, gate) {
   try {
+    gate = gate || await requireHistoryGate(env);
     const result = await env.BAD_VESTI_DB.prepare(
-      "DELETE FROM telegram_updates WHERE update_id IN (SELECT update_id FROM telegram_updates WHERE received_at < ? ORDER BY received_at LIMIT 500)"
-    ).bind(Date.now() - UPDATE_RETENTION_MS).run();
+      "DELETE FROM telegram_updates WHERE update_id IN (SELECT update_id FROM telegram_updates WHERE received_at < ? ORDER BY received_at LIMIT 500) AND " + HISTORY_WRITE_GATE
+    ).bind(Date.now() - UPDATE_RETENTION_MS, ...historyGateParams(gate)).run();
     if (result?.success !== true) throw new Error("Unexpected D1 cleanup result");
   } catch (_) {
     console.error("D1 update cleanup failed");
@@ -1197,10 +1219,12 @@ async function cleanupTelegramUpdates(env) {
 export default {
   async scheduled(controller, env, ctx) {
     console.log("Cron triggered:", controller.cron);
+    let gate;
     try {
-      if (!(await groupHistoryReady(env))) { console.warn("History cutover paused; cron skipped"); return; }
+      gate = await groupHistoryReady(env);
+      if (!gate) { console.warn("History cutover paused; cron skipped"); return; }
     } catch (_) { console.error("History cutover state unavailable; cron skipped"); return; }
-    if (controller.cron === HEALTH_CRON) ctx.waitUntil(Promise.all([runHealth(env), cleanupTelegramUpdates(env), cleanupGroupHistory(env)]));
+    if (controller.cron === HEALTH_CRON) ctx.waitUntil(Promise.all([runHealth(env), cleanupTelegramUpdates(env, gate), cleanupGroupHistory(env, gate)]));
     else if (controller.cron === "0 18 * * *") ctx.waitUntil(runDailyVesti(env));
     else console.warn("Unknown cron; ignored", controller.cron);
   },
@@ -1244,13 +1268,13 @@ export default {
     // Claim before metrics, KV, callbacks or external API calls.
     // Once claimed, never automatically release it: an external send may have succeeded.
     try {
-      if (!(await groupHistoryReady(env))) return new Response("Temporarily unavailable", {status:503});
+      const gate = await requireHistoryGate(env);
       const m = update.message;
       const storeGroup = !update.callback_query && m?.chat && m.chat.type !== "private" &&
         typeof m.text === "string" && m.text && !m.from?.is_bot && !m.text.trim().startsWith("/");
       const claimed = storeGroup
-        ? await saveChatMessage(env, m, update.update_id)
-        : await claimTelegramUpdate(env, update.update_id);
+        ? await saveChatMessage(env, m, update.update_id, gate)
+        : await claimTelegramUpdate(env, update.update_id, gate);
       if (!claimed) return new Response("OK");
     } catch (_) {
       console.error("D1 update registration failed");

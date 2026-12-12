@@ -20,7 +20,7 @@ try {
     const ddl=fs.readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8').replace(/^\s*--.*$/gm,'');
     for(const stmt of ddl.split(';').map(s=>s.trim()).filter(Boolean)) await db.prepare(stmt).run();
   }
-  await db.prepare('INSERT INTO group_history_control VALUES (1,?,1)').bind('a'.repeat(64)).run();
+  await db.prepare('INSERT INTO group_history_control(singleton,snapshot_id,ready) VALUES (1,?,1)').bind('a'.repeat(64)).run();
   const now=Date.now();
   const group='-10';
   await db.prepare('INSERT INTO group_history_state VALUES (?,?)').bind(group,now+3600000).run();

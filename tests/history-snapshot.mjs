@@ -45,7 +45,7 @@ rejects('changed snapshot requires explicit replacement',()=>importLocalHistory(
 const source=fs.readFileSync(new URL('../worker.js',import.meta.url),'utf8');
 let network=0,kvCalls=0,metrics=0;
 const mockFetch=async()=>{network++;throw Error('network must not be used');};
-const api=new Function('fetch','console',source.replace('export default {','const worker = {')+'\nreturn {worker,saveChatMessage,groupHistoryReady};')(mockFetch,{log(){},warn(){},error(){}});
+const api=new Function('fetch','console',source.replace('export default {','const worker = {')+'\nreturn {worker,saveChatMessage,groupHistoryReady,claimTelegramUpdate,cleanupTelegramUpdates,cleanupGroupHistory};')(mockFetch,{log(){},warn(){},error(){}});
 const env={BOT_TOKEN:'test',GEMINI_API_KEY:'test',WEBHOOK_SECRET:'test',BAD_VESTI_DB:db,CHAT_HISTORY:{async get(){kvCalls++;return null;},async put(){kvCalls++;}},VESTI_METRICS:{writeDataPoint(){metrics++;}}};
 const message={chat:{id:-10,type:'group',title:'Synthetic'},from:{first_name:'Test'},message_id:7,date:Math.floor(now/1000),text:'new'};
 const request=()=>new Request('https://example.invalid/',{method:'POST',headers:{'X-Telegram-Bot-Api-Secret-Token':'test'},body:JSON.stringify({update_id:77,message})});
@@ -80,5 +80,39 @@ check('re-cutover snapshot includes rollback-period messages',migrated.groups.fi
 check('re-cutover remains disabled pending review',sql.prepare('SELECT ready FROM group_history_control').get().ready===0);
 check('re-cutover preserves prior update claims',!!sql.prepare('SELECT 1 FROM telegram_updates WHERE update_id=77').get());
 check('re-cutover verifies full snapshot hash',exportLocalHistory(sql).snapshotId===migrated.snapshotId);
+// Race: capture the gate, then close it before any write.
+sql.exec('UPDATE group_history_control SET ready=1,generation=generation+1');
+const stale=await api.groupHistoryReady(env);
+sql.exec('UPDATE group_history_control SET ready=0');
+const oldClaim=999001;
+sql.prepare('INSERT INTO telegram_updates VALUES (?,?)').run(oldClaim,now-4*86400000);
+const rowsBefore=JSON.stringify(sql.prepare('SELECT * FROM group_history ORDER BY id').all());
+const statesBefore=JSON.stringify(sql.prepare('SELECT * FROM group_history_state ORDER BY chat_id').all());
+await assert.rejects(api.saveChatMessage(env,message,999002,stale),/paused or generation/);
+check('late group batch cannot write after pause',!sql.prepare('SELECT 1 FROM telegram_updates WHERE update_id=999002').get()&&JSON.stringify(sql.prepare('SELECT * FROM group_history ORDER BY id').all())===rowsBefore&&JSON.stringify(sql.prepare('SELECT * FROM group_history_state ORDER BY chat_id').all())===statesBefore);
+await assert.rejects(api.claimTelegramUpdate(env,999003,stale),/paused or generation/);
+check('late ordinary claim rejected after pause',!sql.prepare('SELECT 1 FROM telegram_updates WHERE update_id=999003').get());
+await api.cleanupTelegramUpdates(env,stale);
+await api.cleanupGroupHistory(env,stale);
+check('late cleanup preserves claims and history',!!sql.prepare('SELECT 1 FROM telegram_updates WHERE update_id=?').get(oldClaim)&&JSON.stringify(sql.prepare('SELECT * FROM group_history ORDER BY id').all())===rowsBefore);
+sql.exec('UPDATE group_history_control SET ready=1,generation=generation+1');
+await assert.rejects(api.saveChatMessage(env,message,999004,stale),/paused or generation/);
+await assert.rejects(api.claimTelegramUpdate(env,999005,stale),/paused or generation/);
+check('previous generation cannot write after reopening same snapshot',!sql.prepare('SELECT 1 FROM telegram_updates WHERE update_id IN (999004,999005)').get());
+check('current generation accepts ordinary claim',await api.claimTelegramUpdate(env,999005));
+// Simulate pause exactly after the webhook reads its active gate.
+const originalPrepare=db.prepare;
+let armed=true;
+db.prepare=function(query){
+  const stmt=originalPrepare.call(this,query);
+  if(!query.includes('SELECT ready,snapshot_id,generation'))return stmt;
+  return {bind(...args){const bound=stmt.bind(...args);return {...bound,async first(){const row=await bound.first();if(armed){armed=false;sql.exec('UPDATE group_history_control SET ready=0');}return row;}};}};
+};
+const raceUpdate={update_id:999006,message:{...message,message_id:99}};
+const raceRequest=new Request('https://example.invalid/',{method:'POST',headers:{'X-Telegram-Bot-Api-Secret-Token':'test'},body:JSON.stringify(raceUpdate)});
+const beforeEffects=[network,kvCalls,metrics];
+check('webhook paused between gate and transaction returns 503',(await api.worker.fetch(raceRequest,env)).status===503);
+check('racing webhook leaves no claim or external side effect',!sql.prepare('SELECT 1 FROM telegram_updates WHERE update_id=999006').get()&&JSON.stringify(beforeEffects)===JSON.stringify([network,kvCalls,metrics]));
+db.prepare=originalPrepare;
 sql.close();
 console.log(passed+'/'+passed+' offline history migration and rollback checks passed.');
