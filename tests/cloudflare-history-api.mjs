@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { makeLocalD1 } from './local-d1.mjs';
 import { prepareSnapshot } from '../scripts/history-snapshot.mjs';
 import { createKVHistoryReader, collectStableHistory } from '../scripts/cloudflare-history-reader.mjs';
-import { createD1HistoryClient, importD1History, exportD1History } from '../scripts/cloudflare-d1-history.mjs';
+import { createD1HistoryClient, importD1History, exportD1History, replaceD1History } from '../scripts/cloudflare-d1-history.mjs';
 import { createKVHistoryRestorer, restoreKVHistory } from '../scripts/cloudflare-kv-restore.mjs';
 
 // Real SQLite + synthetic HTTP responses. Never call a remote endpoint.
@@ -55,7 +55,20 @@ const mockFetch=async(raw,options)=>{
  }
  if(url.pathname.endsWith('/query')){
    assert.equal(options.method,'POST');
-   const {sql:query,params}=JSON.parse(options.body);
+   const body=JSON.parse(options.body);
+   if(body.batch){
+     assert.ok(Array.isArray(body.batch)&&body.batch.length===3);
+     sql.exec('BEGIN');
+     try {
+       const result=body.batch.map(({sql:query,params},i)=>{
+         if(d1Fault==='replacement-fault'&&i===1)throw Error('synthetic batch failure');
+         return {success:true,results:[],meta:{changes:Number(sql.prepare(query).run(...params).changes)}};
+       });
+       sql.exec('COMMIT');
+       return ok({result});
+     }catch(e){sql.exec('ROLLBACK');throw e;}
+   }
+   const {sql:query,params}=body;
    if(d1Fault==='bad-response')return ok({result:[]});
    if(d1Fault==='before-insert'&&query.startsWith('INSERT INTO group_history('))throw Error('synthetic network fault');
    const statement=sql.prepare(query);
@@ -128,5 +141,22 @@ const after=await reader.snapshotOnce();
 const repeat=await restoreKVHistory(kv,d1,{...restoreOpts,approvedKVSnapshotId:after.snapshotId});
 check('verified rollback rerun skips unchanged keys',repeat.puts===0&&repeat.deletes===0);
 check('D1 source unchanged by rollback',(await exportD1History(d1,{confirmFrozen:true})).snapshotId===source.snapshotId);
+// The old KV writer receives another message after rollback.
+kvData.get('chat_messages:-10').history.push(message('after rollback'));
+const resumed=await collectStableHistory(reader,{expectedInventory:['-10'],confirmFrozen:true});
+const replaceOpts={confirmFrozen:true,approvedSnapshotId:resumed.snapshotId,approvedD1SnapshotId:source.snapshotId,now};
+await rejects('replacement requires both approved hashes',()=>replaceD1History(d1,resumed,{...replaceOpts,approvedD1SnapshotId:'0'.repeat(64)}),/preimage changed/);
+const empty=prepareSnapshot({inventory:[],groups:[]});
+await rejects('replacement cannot omit active group',()=>replaceD1History(d1,empty,{...replaceOpts,approvedSnapshotId:empty.snapshotId}),/Missing previously active group/);
+d1Fault='replacement-fault';
+await rejects('replacement stops on batch failure',()=>replaceD1History(d1,resumed,replaceOpts),/outcome may be unknown/);
+check('failed synthetic REST batch preserves original D1', (await exportD1History(d1,{confirmFrozen:true})).snapshotId===source.snapshotId);
+d1Fault='';
+const replacement=await replaceD1History(d1,resumed,replaceOpts);
+const reexport=await exportD1History(d1,{confirmFrozen:true});
+check('replacement verifies final hash',replacement.snapshotId===reexport.snapshotId);
+check('replacement retains new KV message',reexport.groups.find(g=>g.chatId==='-10').history.at(-1).text==='after rollback');
+check('replacement retains expired marker without content',reexport.groups.find(g=>g.chatId==='-20').history.length===0);
+check('replacement preserves claims and remains paused',!!sql.prepare('SELECT 1 FROM telegram_updates WHERE update_id=42').get()&&sql.prepare('SELECT ready FROM group_history_control').get().ready===0);
 sql.close();
 console.log(checks+'/'+checks+' mocked Cloudflare history API checks passed.');
