@@ -10,8 +10,10 @@ const manifest=(process.env.PATH||'').split(path.delimiter)
   .find(file=>fs.existsSync(file));
 assert.ok(manifest,'Run through npm exec --package=wrangler@4.173.1 -- node tests/d1-cost.mjs');
 const require=createRequire(manifest);
-const {Miniflare}=require('miniflare');
-const mf=new Miniflare({modules:true,script:'export default {fetch(){return new Response("local");}}',compatibilityDate:'2025-01-01',d1Databases:{DB:'synthetic-history-cost'}});
+const {Miniflare,convertV4MiniflareOptions}=require('miniflare');
+const options={modules:true,script:'export default {fetch(){return new Response("local");}}',compatibilityDate:'2025-01-01',d1Databases:{DB:'synthetic-history-cost'}};
+// Wrangler's bundled Miniflare v5 requires the new workers config shape.
+const mf=new Miniflare(typeof convertV4MiniflareOptions==='function'?convertV4MiniflareOptions(options):options);
 try {
   const db=await mf.getD1Database('DB');
   for(const file of ['0001_telegram_updates.sql','0002_group_history.sql']){
