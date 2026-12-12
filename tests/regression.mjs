@@ -7,7 +7,7 @@ import path from 'node:path';
 import { makeLocalD1 } from './local-d1.mjs';
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const source = fs.readFileSync(path.join(root,'worker.js'),'utf8');
-const {sql,db:D1} = makeLocalD1();
+const {sql,db:D1,failBatchAt} = makeLocalD1();
 // Synthetic empty snapshot: only the test database is enabled.
 sql.prepare('INSERT INTO group_history_control VALUES (1,?,1)').run('a'.repeat(64));
 const records = new Map(), sent = [], metrics = [], calls = [], errors = [], events=[];
@@ -108,4 +108,39 @@ aiError=true;await msg('Бэд, привет');check('Gemini error metric and fr
 aiError=false;sendError=true;try{await mod.sendTelegram(env,123,'synthetic');assert.fail('expected error');}catch(e){if(e.code==='ERR_ASSERTION')throw e;}sendError=false;check('Telegram failure metric',metrics.some(x=>x.blobs[0]==='telegram_error'));
 check('metric schema carries no user ID/text',metrics.every(x=>x.blobs.length===1&&x.indexes.length===1&&x.indexes[0]==='bad-vesti'&&x.doubles.length===1));
 check('metrics optional when binding absent',await mod.generateWithGemini({...env,VESTI_METRICS:undefined},'test')==='Тестовый ответ.');
+// Targeted storage failure tests; no actual service calls.
+const originalPrepare=D1.prepare;
+let failedRead='';
+D1.prepare=function(query){
+  if(failedRead==='history'&&query.startsWith('SELECT h.name,h.text,h.date,h.timestamp'))throw Error('synthetic history read failure');
+  if(failedRead==='inventory'&&query.startsWith('SELECT chat_id FROM group_history_state'))throw Error('synthetic inventory failure');
+  return originalPrepare.call(this,query);
+};
+failedRead='history';
+genBefore=countCalls(':generateContent');
+check('manual Vesti reports D1 read failure',(await msg('/vesti')).status===200&&sent.at(-1).text.includes('История переписки временно недоступна'));
+check('manual Vesti does not call Gemini on missing history',countCalls(':generateContent')===genBefore);
+failedRead='inventory';
+before=sent.length;
+await cron('0 18 * * *');
+check('failed group inventory does not send evening Vesti',sent.length===before&&countCalls(':generateContent')===genBefore);
+failedRead='';
+const oldPut=KV.put;
+KV.put=async function(k,v,o){if(k.startsWith('registered_group:'))throw Error('synthetic registry write failure');return oldPut.call(this,k,v,o);};
+random=1;
+await msg('Сообщение без регистрации в KV',{id:-9876});
+check('history survives KV registry failure',!records.has('registered_group:-9876')&&sql.prepare('SELECT count(*) n FROM group_history WHERE chat_id=?').get('-9876').n===1);
+await cron('0 18 * * *');
+check('evening Vesti discovers group even without KV registry',sent.some(x=>Number(x.chat_id)===-9876&&x.text.startsWith('🌙 ВЕЧЕРНИЕ ВЕСТИ')));
+KV.put=oldPut;
+const fixed={update_id:900000,message:{chat:{id:-9877,type:'group',title:'Synthetic'},from:{id:7,first_name:'Test'},message_id:1,date:Math.floor(Date.now()/1000),text:'synthetic group text'}};
+const snapshotBefore=securitySnapshot();
+failBatchAt(3);
+check('failed group batch returns HTTP 503',(await req(fixed)).status===503);
+check('failed group batch has no claim, history or external side effects',securitySnapshot()===snapshotBefore&&sql.prepare('SELECT count(*) n FROM group_history WHERE chat_id=?').get('-9877').n===0);
+failBatchAt(-1);
+check('retry after failed group batch stores one message',(await req(fixed)).status===200&&sql.prepare('SELECT count(*) n FROM group_history WHERE chat_id=?').get('-9877').n===1);
+const retrySnapshot=securitySnapshot();
+check('duplicate group webhook has no additional effects',(await req(fixed)).status===200&&securitySnapshot()===retrySnapshot&&sql.prepare('SELECT count(*) n FROM group_history WHERE chat_id=?').get('-9877').n===1);
+D1.prepare=originalPrepare;
 console.log(`\n${passed}/${passed} local mock checks passed. Expected synthetic error logs: ${errors.length}. No network calls. No production changes.`);
