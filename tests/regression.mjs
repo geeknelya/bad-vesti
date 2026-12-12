@@ -4,8 +4,12 @@ import fs from 'node:fs';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const source = fs.readFileSync(path.join(root,'worker.js'),'utf8');
+const sql = new DatabaseSync(':memory:');
+sql.exec(fs.readFileSync(path.join(root,'migrations/0001_telegram_updates.sql'),'utf8'));
+const D1 = {prepare(query){return {bind(...args){return {async run(){return {success:true,meta:{changes:Number(sql.prepare(query).run(...args).changes)}};}};}};}};
 const records = new Map(), sent = [], metrics = [], calls = [], errors = [], events=[];
 let aiError=false, aiText='Тестовый ответ.', metadataError=false, telegramError=false, sendError=false, webhook='https://bad-vesti.gudkovm393.workers.dev', random=0.05;
 const ok = result => ({ok:true,status:200,json:async()=>({ok:true,result})});
@@ -34,10 +38,10 @@ class MockResponse {constructor(body,opts={}){this.body=body;this.status=opts.st
 // Exact production file is not edited; only the entry declaration is replaced in the test runtime.
 const compiled=new Function('fetch','console','AbortSignal','Response','Math',source.replace('export default {','const worker = {')+'\nreturn {worker,checkHealth,runHealth,generateWithGemini,sendTelegram,statisticsText,getStatistics,getMoscowDayKey,cleanPrediction};');
 const mod=compiled(fakeFetch,mockConsole,{timeout(){}},MockResponse,math);
-const env={BOT_TOKEN:'test-token',GEMINI_API_KEY:'test-key',WEBHOOK_SECRET:'test-secret',CHAT_HISTORY:KV,AUTO_CHAT_IDS:'-5497814989',ADMIN_USER_ID:'123',CF_ACCOUNT_ID:'0123456789abcdef0123456789abcdef',ANALYTICS_READ_TOKEN:'test-read',VESTI_METRICS:{writeDataPoint(x){metrics.push(x);}}};
-let idCounter=0,passed=0;
+const env={BOT_TOKEN:'test-token',GEMINI_API_KEY:'test-key',WEBHOOK_SECRET:'test-secret',BAD_VESTI_DB:D1,CHAT_HISTORY:KV,AUTO_CHAT_IDS:'-5497814989',ADMIN_USER_ID:'123',CF_ACCOUNT_ID:'0123456789abcdef0123456789abcdef',ANALYTICS_READ_TOKEN:'test-read',VESTI_METRICS:{writeDataPoint(x){metrics.push(x);}}};
+let idCounter=0,updateCounter=0,passed=0;
 function check(label,condition){assert.ok(condition,label);console.log('PASS '+label);passed++;}
-async function req(update,secret='test-secret') {return mod.worker.fetch({method:'POST',headers:{get:()=>secret},json:async()=>update},env);}
+async function req(update,secret='test-secret') {return mod.worker.fetch({method:'POST',headers:{get:()=>secret},json:async()=>({update_id:++updateCounter,...update})},env);}
 async function msg(text,{id=-5497814989,user=7,type='group',reply,fromBot=false}={}){return req({message:{chat:{id,type,title:'Synthetic group'},from:{id:user,first_name:'Тест',is_bot:fromBot},message_id:++idCounter,date:Math.floor(Date.now()/1000),text,...(reply?{reply_to_message:{from:{id:99},text:reply}}:{})}});}
 const cb=(id,data,chatId=id,type='private',secret='test-secret')=>req({callback_query:{id:'cb',from:{id},message:{chat:{id:chatId,type}},data}},secret);
 async function cron(cron){const jobs=[];await mod.worker.scheduled({cron},env,{waitUntil(p){jobs.push(p);}});await Promise.all(jobs);return jobs.length;}
@@ -46,7 +50,7 @@ const countCalls = part=>calls.filter(x=>x.url.includes(part)).length;
 check('GET liveness text', (await mod.worker.fetch({method:'GET'},env)).body==='Bad Vesti is alive 😈');
 check('missing configuration returns 500',(await mod.worker.fetch({method:'POST'},{})).status===500);
 check('malformed JSON returns 400',(await mod.worker.fetch({method:'POST',headers:{get:()=>env.WEBHOOK_SECRET},json:async()=>{throw Error('bad json');}},env)).status===400);
-const securitySnapshot=()=>JSON.stringify([records.size,sent.length,metrics.length,calls.length]);
+const securitySnapshot=()=>JSON.stringify([records.size,sent.length,metrics.length,calls.length,sql.prepare('SELECT count(*) AS n FROM telegram_updates').get().n]);
 const beforeSecurity=securitySnapshot();
 let jsonReads=0;
 const blockedRequest=(secret)=>({method:'POST',headers:{get:()=>secret},json:async()=>{jsonReads++;return {message:{chat:{id:123,type:'private'},from:{id:123,first_name:'Test'},message_id:1,text:'/admin'}};}});
