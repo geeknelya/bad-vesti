@@ -9,7 +9,7 @@ const errors=[], records=new Map();
 let writes=0,passed=0;
 const kv={async get(k){return records.get(k)??null;},async put(k,v){writes++;records.set(k,JSON.parse(v));}};
 const env={BAD_VESTI_DB:db,CHAT_HISTORY:kv};
-const api=new Function('console',source.replace('export default {','const worker = {')+'\nreturn {saveChatMessage,getChatHistory,getStoredGroupHistory,cleanupGroupHistory};')({log(){},warn(){},error(...a){errors.push(a);}});
+const api=new Function('console',source.replace('export default {','const worker = {')+'\nreturn {saveChatMessage,getChatHistory,getStoredGroupHistory,cleanupGroupHistory,getRegisteredGroups};')({log(){},warn(){},error(...a){errors.push(a);}});
 const check=(label,condition)=>{assert.ok(condition,label);passed++;console.log('PASS '+label);};
 const now=Date.now(),ttl=7*24*60*60*1000;
 const msg=(chat,id,text='new-'+id,title='Test group')=>({chat:{id:chat,type:'group',title},from:{first_name:'Test'},message_id:id,date:Math.floor(now/1000),text});
@@ -77,5 +77,23 @@ check('no unexpected errors logged',errors.length===0);
 // A duplicate received after retention must not revive an expired history.
 sql.prepare('UPDATE group_history_state SET expires_at=? WHERE chat_id=?').run(now-1,'-30');
 check('claimed duplicate cannot revive expired history',await save(-30,2)===false&&(await api.getStoredGroupHistory(env,-30)).length===0);
+// Many expired markers with no physical history must remain available
+// to snapshot tooling without hiding active groups or breaking cleanup.
+const insertState=sql.prepare('INSERT INTO group_history_state(chat_id,expires_at) VALUES (?,?)');
+const insertRow=sql.prepare('INSERT INTO group_history(chat_id,entry_key,name,text,date,timestamp) VALUES (?,?,?,?,?,?)');
+for(let i=1000;i<2000;i++)insertState.run(String(-i),now-1000);
+for(const id of ['-40','-50','-60']){
+ insertState.run(id,now-1000);
+ for(let i=0;i<200;i++)insertRow.run(id,'synthetic:'+i,'Test','synthetic','date',now);
+}
+const expiredCount=()=>sql.prepare('SELECT count(*) n FROM group_history h JOIN group_history_state s ON s.chat_id=h.chat_id WHERE s.expires_at<=?').get(now).n;
+const expiredBefore=expiredCount();
+await api.cleanupGroupHistory(env);
+check('cleanup deletes no more than 500 expired rows per tick',expiredBefore-expiredCount()===500);
+check('cleanup retains all empty expiry markers',sql.prepare('SELECT count(*) n FROM group_history_state WHERE CAST(chat_id AS INTEGER) BETWEEN -1999 AND -1000').get().n===1000);
+await api.cleanupGroupHistory(env);
+check('next cleanup removes remaining expired rows',expiredCount()===0);
+check('indexed evening inventory excludes expired groups and markers',(await api.getRegisteredGroups(env)).map(g=>g.chatId).join(',')==='-10,-20');
+check('cleanup preserves all live history',rows(-10).length===200&&rows(-20).length===1&&errors.length===0);
 sql.close();
 console.log(passed+'/'+passed+' group history checks passed.');

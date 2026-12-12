@@ -433,7 +433,9 @@ async function cleanupGroupHistory(env, gate) {
   try {
     gate = gate || await requireHistoryGate(env);
     const result = await env.BAD_VESTI_DB.prepare(
-      "DELETE FROM group_history WHERE id IN (SELECT h.id FROM group_history h JOIN group_history_state s ON s.chat_id = h.chat_id WHERE s.expires_at <= ? LIMIT 500) AND " + HISTORY_WRITE_GATE
+      // Enumerate only groups with physical rows, via successive indexed
+      // seeks. Empty expiry markers remain available to the migration tools.
+      "DELETE FROM group_history WHERE id IN (WITH RECURSIVE occupied(chat_id) AS (SELECT min(chat_id) FROM group_history UNION ALL SELECT (SELECT min(chat_id) FROM group_history WHERE chat_id > occupied.chat_id) FROM occupied WHERE chat_id IS NOT NULL) SELECT h.id FROM occupied CROSS JOIN group_history_state s ON s.chat_id=occupied.chat_id CROSS JOIN group_history h ON h.chat_id=occupied.chat_id WHERE s.expires_at <= ? LIMIT 500) AND " + HISTORY_WRITE_GATE
     ).bind(Date.now(), ...historyGateParams(gate)).run();
     if (result?.success !== true) throw new Error("D1 history cleanup failed");
     // Keep expiry state for rollback inventory; never read legacy KV history.
@@ -504,7 +506,7 @@ function getMoscowDateFromTimestamp(timestamp) {
 // Persistent KV registry writes are retained for old-version rollback.
 async function getRegisteredGroups(env) {
   const result = await env.BAD_VESTI_DB.prepare(
-    "SELECT chat_id FROM group_history_state WHERE expires_at > ? ORDER BY chat_id"
+    "SELECT chat_id FROM group_history_state INDEXED BY idx_group_history_expiry WHERE expires_at > ? ORDER BY chat_id"
   ).bind(Date.now()).all();
   if (result.success !== true || !Array.isArray(result.results)) throw new Error("D1 group inventory unavailable");
   return result.results.map(row => ({chatId: Number(row.chat_id)}));

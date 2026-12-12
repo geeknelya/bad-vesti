@@ -28,7 +28,7 @@ try {
   let batches=[];
   const measured={prepare:q=>db.prepare(q),async batch(statements){const results=await db.batch(statements);batches.push(results);return results;}};
   const source=fs.readFileSync(new URL('../worker.js',import.meta.url),'utf8');
-  const api=new Function('console',source.replace('export default {','const worker = {')+'\nreturn {saveChatMessage};')({log(){},warn(){},error(){}});
+  const api=new Function('console',source.replace('export default {','const worker = {')+'\nreturn {saveChatMessage,cleanupGroupHistory,getRegisteredGroups};')({log(){},warn(){},error(){}});
   const env={BAD_VESTI_DB:measured,CHAT_HISTORY:{async get(){return {title:'Test'};},async put(){}}};
   const message=id=>({chat:{id:-10,type:'group',title:'Test'},from:{first_name:'Test'},message_id:id,date:Math.floor(now/1000),text:'synthetic'});
   const summarize=(scenario)=>{
@@ -56,5 +56,25 @@ try {
   const expired=summarize('expired-group-renewal');
   assert.equal((await db.prepare('SELECT count(*) n FROM group_history WHERE chat_id=?').bind(group).first()).n,1);
   console.log('D1_COST_ESTIMATE '+JSON.stringify({scenario:'normal writes only, excludes readiness, cleanup, other bot and account traffic',readBound:normal.read?Math.floor(5000000/normal.read):null,writeBound:normal.write?Math.floor(100000/normal.write):null}));
+  // Empty expired markers were the audit's worst case. Measure the actual
+  // Worker queries, not a separately rewritten approximation.
+  await db.prepare("WITH RECURSIVE seq(n) AS (SELECT 1000 UNION ALL SELECT n+1 FROM seq WHERE n<1999) INSERT INTO group_history_state(chat_id,expires_at) SELECT '-'||n,? FROM seq").bind(now-1000).run();
+  const metrics=[];
+  const measuredMaintenance={prepare(query){return {bind(...args){
+    const bound=db.prepare(query).bind(...args);
+    return {first:()=>bound.first(),async run(){const r=await bound.run();metrics.push(r.meta);return r;},async all(){const r=await bound.all();metrics.push(r.meta);return r;}};
+  }};}};
+  const maintenanceEnv={...env,BAD_VESTI_DB:measuredMaintenance};
+  await api.cleanupGroupHistory(maintenanceEnv);
+  assert.equal(metrics.length,1);
+  const cleanup=metrics.pop();
+  assert.ok(Number.isSafeInteger(cleanup.rows_read)&&cleanup.rows_read<100,'empty markers must not dominate cleanup reads');
+  assert.equal(cleanup.rows_written,0);
+  assert.deepEqual(await api.getRegisteredGroups(maintenanceEnv),[{chatId:-10}]);
+  assert.equal(metrics.length,1);
+  const inventory=metrics.pop();
+  assert.ok(Number.isSafeInteger(inventory.rows_read)&&inventory.rows_read<100,'inventory must use expiry index');
+  assert.equal((await db.prepare('SELECT count(*) n FROM group_history_state').first()).n,1001);
+  console.log('D1_MAINTENANCE '+JSON.stringify({emptyMarkers:1000,cleanup:{read:cleanup.rows_read,write:cleanup.rows_written},inventory:{read:inventory.rows_read,write:inventory.rows_written}}));
   console.log('Local D1 metering complete; emulator metadata is not production billing evidence.');
 } finally {await mf.dispose();}
