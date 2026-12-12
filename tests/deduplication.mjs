@@ -7,8 +7,10 @@ const schema = fs.readFileSync(new URL('../migrations/0001_telegram_updates.sql'
 const db = new DatabaseSync(':memory:');
 db.exec(schema);
 db.exec(schema);
+db.exec(fs.readFileSync(new URL('../migrations/0002_group_history.sql',import.meta.url),'utf8'));
+db.prepare('INSERT INTO group_history_control VALUES (1,?,1)').run('a'.repeat(64));
 let mode = 'ok', calls = 0, writes = 0, sends = 0, metrics = 0, checks = 0;
-const binding = {prepare(query){return {bind(...args){return {async run(){
+const binding = {prepare(query){return {bind(...args){return {async first(){return db.prepare(query).get(...args)??null;},async run(){
   calls++;
   if(mode === 'throw') throw Error('synthetic unavailable');
   if(mode === 'bad') return {success:false,meta:{changes:0}};
