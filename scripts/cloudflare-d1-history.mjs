@@ -10,18 +10,23 @@ export function createD1HistoryClient({accountId,databaseId,token,fetchImpl=glob
   requireThat(typeof accountId==='string'&&/^[a-f0-9]{32}$/i.test(accountId)&&typeof databaseId==='string'&&/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(databaseId),'Invalid D1 resource ID');
   requireThat(typeof token==='string'&&token.trim()&&typeof fetchImpl==='function','D1 credential and fetch required');
   const url='https://api.cloudflare.com/client/v4/accounts/'+accountId+'/d1/database/'+databaseId+'/query';
-  return {async query(sql,params=[]) {
+  async function request(body,count) {
     let payload;
     try {
-      const response=await fetchImpl(url,{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({sql,params:params.map(String)}),redirect:'error',signal:AbortSignal.timeout(25000)});
+      const response=await fetchImpl(url,{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify(body),redirect:'error',signal:AbortSignal.timeout(25000)});
       if(!response.ok) throw Error('HTTP '+response.status);
       payload=await response.json();
     } catch {throw Error('Cloudflare D1 request failed; outcome may be unknown');}
-    requireThat(payload.success===true&&Array.isArray(payload.result)&&payload.result.length===1,'Invalid D1 response');
-    const result=payload.result[0];
-    requireThat(result.success===true&&Array.isArray(result.results)&&Number.isSafeInteger(result.meta?.changes)&&result.meta.changes>=0,'D1 query failed');
-    return {rows:result.results,changes:result.meta.changes};
-  }};
+    requireThat(payload.success===true&&Array.isArray(payload.result)&&payload.result.length===count,'Invalid D1 response');
+    return payload.result.map(result=>{
+      requireThat(result.success===true&&Array.isArray(result.results)&&Number.isSafeInteger(result.meta?.changes)&&result.meta.changes>=0,'D1 query failed');
+      return {rows:result.results,changes:result.meta.changes};
+    });
+  }
+  return {
+    async query(sql,params=[]){return (await request({sql,params:params.map(String)},1))[0];},
+    async batch(statements){requireThat(Array.isArray(statements)&&statements.length>0,'Empty D1 batch');return request({batch:statements.map(({sql,params=[]})=>({sql,params:params.map(String)}))},statements.length);}
+  };
 }
 
 async function control(client) {
@@ -99,4 +104,47 @@ export async function importD1History(client,input,{confirmFrozen=false,approved
   const final=await control(client);
   requireThat(final?.ready===0&&final.snapshot_id===snapshot.snapshotId&&verified.snapshotId===snapshot.snapshotId,'D1 verification failed; leave processing disabled');
   return {snapshotId:verified.snapshotId,groups:verified.groups.length,rows:verified.groups.reduce((n,g)=>n+g.history.length,0),ready:false};
+}
+
+// Re-cutover after KV has been authoritative. The operator must retain
+// both snapshots privately and explicitly approve both hashes. On a
+// partial or ambiguous failure recapture the D1 preimage and approve it
+// again; never enable readiness from this function.
+export async function replaceD1History(client,input,{confirmFrozen=false,approvedSnapshotId,approvedD1SnapshotId,now=Date.now()}={}) {
+  requireThat(confirmFrozen===true&&validHash(approvedSnapshotId)&&validHash(approvedD1SnapshotId),'Frozen writers and both approved snapshots required');
+  requireThat(Number.isSafeInteger(now)&&now>0,'Invalid clock');
+  const source=prepareSnapshot(input);
+  requireThat(input.snapshotId===source.snapshotId&&approvedSnapshotId===source.snapshotId,'Snapshot checksum or approval mismatch');
+  requireThat(source.groups.every(g=>Buffer.byteLength(JSON.stringify(g.history),'utf8')<1800000),'History JSON exceeds safe D1 parameter size');
+  const state=await control(client);
+  requireThat(state?.ready===0,'D1 must be initialized and paused');
+  const old=await exportD1History(client,{confirmFrozen:true});
+  requireThat(old.snapshotId===approvedD1SnapshotId,'D1 preimage changed');
+  const groups=[...source.groups];
+  for(const previous of old.groups) {
+    if(source.inventory.includes(previous.chatId)) continue;
+    // A missing active key is not proof of expiry. Require independent
+    // confirmation of absence via the reviewed inventory, plus old expiry.
+    requireThat(previous.expiresAt<=now,'Missing previously active group; refuse replacement');
+    groups.push({chatId:previous.chatId,expiresAt:previous.expiresAt,history:[]});
+  }
+  const expected=prepareSnapshot({inventory:groups.map(g=>g.chatId),groups});
+  const guard='EXISTS (SELECT 1 FROM group_history_control WHERE singleton=1 AND ready=0 AND snapshot_id=?)';
+  for(const g of expected.groups) {
+    const current=await control(client);
+    requireThat(current?.ready===0&&current.snapshot_id===state.snapshot_id,'D1 control changed; keep writers paused');
+    const statements=[
+      {sql:'DELETE FROM group_history WHERE chat_id=? AND '+guard,params:[g.chatId,state.snapshot_id]},
+      {sql:'INSERT INTO group_history_state(chat_id,expires_at) SELECT ?,? WHERE '+guard+' ON CONFLICT(chat_id) DO UPDATE SET expires_at=excluded.expires_at',params:[g.chatId,g.expiresAt,state.snapshot_id]},
+      {sql:"INSERT INTO group_history(chat_id,entry_key,name,text,date,timestamp) SELECT ?, 'legacy:'||j.key, json_extract(j.value,'$.name'), json_extract(j.value,'$.text'), json_extract(j.value,'$.date'), json_extract(j.value,'$.timestamp') FROM json_each(?) j WHERE "+guard+" ORDER BY CAST(j.key AS INTEGER)",params:[g.chatId,JSON.stringify(g.history),state.snapshot_id]}
+    ];
+    await client.batch(statements);
+  }
+  const verified=await exportD1History(client,{confirmFrozen:true});
+  requireThat(verified.snapshotId===expected.snapshotId,'D1 replacement verification failed');
+  const changed=await client.query('UPDATE group_history_control SET snapshot_id=? WHERE singleton=1 AND ready=0 AND snapshot_id=?',[expected.snapshotId,state.snapshot_id]);
+  requireThat(changed.changes===1,'D1 control changed; keep writers paused');
+  const final=await control(client);
+  requireThat(final?.ready===0&&final.snapshot_id===expected.snapshotId,'D1 final verification failed');
+  return {snapshotId:expected.snapshotId,groups:expected.groups.length,rows:expected.groups.reduce((n,g)=>n+g.history.length,0),ready:false};
 }
