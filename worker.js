@@ -304,22 +304,18 @@ async function generateWithGemini(
 
 const GROUP_HISTORY_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
-async function groupHistoryState(env, chatId) {
-  return env.BAD_VESTI_DB.prepare(
-    "SELECT expires_at FROM group_history_state WHERE chat_id = ?"
-  ).bind(String(chatId)).first();
-}
-
-async function legacyGroupHistory(env, chatId) {
-  const history = await env.CHAT_HISTORY.get(`chat_messages:${chatId}`, "json");
-  return Array.isArray(history) ? history.slice(-200) : [];
+// The new Worker must not accept updates until the owner has verified
+// the complete, frozen KV snapshot. Missing/disabled state fails closed.
+async function groupHistoryReady(env) {
+  const row = await env.BAD_VESTI_DB.prepare(
+    "SELECT ready,snapshot_id FROM group_history_control WHERE singleton = ?"
+  ).bind(1).first();
+  return row?.ready === 1 && typeof row.snapshot_id === "string" && /^[a-f0-9]{64}$/.test(row.snapshot_id);
 }
 
 async function saveChatMessage(env, message, updateId) {
   const chatId = String(message.chat.id);
   const db = env.BAD_VESTI_DB;
-  const state = await groupHistoryState(env, chatId);
-  const legacy = state ? [] : await legacyGroupHistory(env, chatId);
   const firstName = message.from?.first_name || "Участник";
   const lastName = message.from?.last_name || "";
   const username = message.from?.username ? ` (@${message.from.username})` : "";
@@ -331,14 +327,8 @@ async function saveChatMessage(env, message, updateId) {
   // the claim is inserted LAST so history and claim commit or roll back together.
   const unclaimed = "NOT EXISTS (SELECT 1 FROM telegram_updates WHERE update_id = ?)";
   const statements = [
-    db.prepare("DELETE FROM group_history WHERE chat_id = ? AND EXISTS (SELECT 1 FROM group_history_state WHERE chat_id = ? AND expires_at <= ?) AND " + unclaimed).bind(chatId, chatId, now, updateId)
+    db.prepare("DELETE FROM group_history WHERE chat_id IN (SELECT chat_id FROM group_history_state WHERE chat_id = ? AND expires_at <= ?) AND chat_id = ? AND " + unclaimed).bind(chatId, now, chatId, updateId)
   ];
-  if (legacy.length) {
-    // One JSON parameter; state guard prevents competing imports.
-    statements.push(db.prepare(
-      "INSERT INTO group_history (chat_id,entry_key,name,text,date,timestamp) SELECT ?, 'legacy:' || j.key, CAST(COALESCE(json_extract(j.value,'$.name'),'Участник') AS TEXT), CAST(COALESCE(json_extract(j.value,'$.text'),'') AS TEXT), CAST(COALESCE(json_extract(j.value,'$.date'),'') AS TEXT), CAST(COALESCE(json_extract(j.value,'$.timestamp'),0) AS INTEGER) FROM json_each(?) j WHERE NOT EXISTS (SELECT 1 FROM group_history_state WHERE chat_id = ?) AND " + unclaimed + " ORDER BY CAST(j.key AS INTEGER) ON CONFLICT(chat_id,entry_key) DO NOTHING"
-    ).bind(chatId, JSON.stringify(legacy), chatId, updateId));
-  }
   statements.push(db.prepare(
     "INSERT INTO group_history (chat_id,entry_key,name,text,date,timestamp) SELECT ?,?,?,?,?,? WHERE " + unclaimed + " ON CONFLICT(chat_id,entry_key) DO NOTHING"
   ).bind(chatId, "message:" + message.message_id, name, String(message.text || "").slice(0,1500), date, timestamp, updateId));
@@ -346,7 +336,7 @@ async function saveChatMessage(env, message, updateId) {
     "INSERT INTO group_history_state (chat_id,expires_at) SELECT ?,? WHERE " + unclaimed + " ON CONFLICT(chat_id) DO UPDATE SET expires_at = MAX(expires_at, excluded.expires_at)"
   ).bind(chatId, now + GROUP_HISTORY_TTL_MS, updateId));
   statements.push(db.prepare(
-    "DELETE FROM group_history WHERE chat_id = ? AND id NOT IN (SELECT id FROM group_history WHERE chat_id = ? ORDER BY id DESC LIMIT 200) AND " + unclaimed
+    "DELETE FROM group_history WHERE chat_id = ? AND id <= (SELECT id FROM group_history WHERE chat_id = ? ORDER BY id DESC LIMIT 1 OFFSET 200) AND " + unclaimed
   ).bind(chatId, chatId, updateId));
   statements.push(db.prepare(
     "INSERT INTO telegram_updates (update_id, received_at) VALUES (?,?) ON CONFLICT(update_id) DO NOTHING"
@@ -368,12 +358,6 @@ async function saveChatMessage(env, message, updateId) {
 }
 
 async function getStoredGroupHistory(env, chatId, limit = 200) {
-  const state = await groupHistoryState(env, chatId);
-  if (!state) {
-    const legacy = await legacyGroupHistory(env, chatId);
-    // A concurrent first write may have completed while KV was being read.
-    if (!(await groupHistoryState(env, chatId))) return legacy.slice(-limit);
-  }
   const result = await env.BAD_VESTI_DB.prepare(
     "SELECT h.name,h.text,h.date,h.timestamp FROM group_history h JOIN group_history_state s ON s.chat_id=h.chat_id WHERE h.chat_id = ? AND s.expires_at > ? ORDER BY h.id DESC LIMIT ?"
   ).bind(String(chatId),Date.now(),limit).all();
@@ -396,7 +380,7 @@ async function cleanupGroupHistory(env) {
       "DELETE FROM group_history WHERE id IN (SELECT h.id FROM group_history h JOIN group_history_state s ON s.chat_id = h.chat_id WHERE s.expires_at <= ? LIMIT 500)"
     ).bind(Date.now()).run();
     if (result?.success !== true) throw new Error("D1 history cleanup failed");
-    // Keep state tombstones so old KV data cannot be imported again.
+    // Keep expiry state for rollback inventory; never read legacy KV history.
   } catch (_) {
     console.error("D1 group history cleanup failed");
   }
@@ -1227,6 +1211,9 @@ async function cleanupTelegramUpdates(env) {
 export default {
   async scheduled(controller, env, ctx) {
     console.log("Cron triggered:", controller.cron);
+    try {
+      if (!(await groupHistoryReady(env))) { console.warn("History cutover paused; cron skipped"); return; }
+    } catch (_) { console.error("History cutover state unavailable; cron skipped"); return; }
     if (controller.cron === HEALTH_CRON) ctx.waitUntil(Promise.all([runHealth(env), cleanupTelegramUpdates(env), cleanupGroupHistory(env)]));
     else if (controller.cron === "0 18 * * *") ctx.waitUntil(runDailyVesti(env));
     else console.warn("Unknown cron; ignored", controller.cron);
@@ -1271,6 +1258,7 @@ export default {
     // Claim before metrics, KV, callbacks or external API calls.
     // Once claimed, never automatically release it: an external send may have succeeded.
     try {
+      if (!(await groupHistoryReady(env))) return new Response("Temporarily unavailable", {status:503});
       const m = update.message;
       const storeGroup = !update.callback_query && m?.chat && m.chat.type !== "private" &&
         typeof m.text === "string" && m.text && !m.from?.is_bot && !m.text.trim().startsWith("/");
