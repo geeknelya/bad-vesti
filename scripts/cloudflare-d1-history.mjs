@@ -1,0 +1,102 @@
+// Administrative D1 adapter. Importing the module performs no network calls.
+// Never invoke against production without owner approval and drained writers.
+import { prepareSnapshot } from './history-snapshot.mjs';
+
+const requireThat=(ok,message)=>{if(!ok) throw Error(message);};
+const validHash=value=>typeof value==='string'&&/^[a-f0-9]{64}$/.test(value);
+const PAGE=100;
+
+export function createD1HistoryClient({accountId,databaseId,token,fetchImpl=globalThis.fetch}) {
+  requireThat(typeof accountId==='string'&&/^[a-f0-9]{32}$/i.test(accountId)&&typeof databaseId==='string'&&/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(databaseId),'Invalid D1 resource ID');
+  requireThat(typeof token==='string'&&token.trim()&&typeof fetchImpl==='function','D1 credential and fetch required');
+  const url='https://api.cloudflare.com/client/v4/accounts/'+accountId+'/d1/database/'+databaseId+'/query';
+  return {async query(sql,params=[]) {
+    let payload;
+    try {
+      const response=await fetchImpl(url,{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({sql,params:params.map(String)}),redirect:'error',signal:AbortSignal.timeout(25000)});
+      if(!response.ok) throw Error('HTTP '+response.status);
+      payload=await response.json();
+    } catch {throw Error('Cloudflare D1 request failed; outcome may be unknown');}
+    requireThat(payload.success===true&&Array.isArray(payload.result)&&payload.result.length===1,'Invalid D1 response');
+    const result=payload.result[0];
+    requireThat(result.success===true&&Array.isArray(result.results)&&Number.isSafeInteger(result.meta?.changes)&&result.meta.changes>=0,'D1 query failed');
+    return {rows:result.results,changes:result.meta.changes};
+  }};
+}
+
+async function control(client) {
+  const {rows}=await client.query('SELECT snapshot_id,ready FROM group_history_control WHERE singleton=1');
+  requireThat(rows.length<=1,'Invalid D1 cutover state');
+  const row=rows[0];
+  if(row) requireThat(validHash(row.snapshot_id)&&(row.ready===0||row.ready===1),'Invalid D1 cutover state');
+  return row??null;
+}
+
+// A read is only meaningful with ALL writers stopped and drained.
+// Control state is checked before and after the paginated export.
+export async function exportD1History(client,{confirmFrozen=false}={}) {
+  requireThat(confirmFrozen===true,'Frozen and drained writers required');
+  const before=await control(client);
+  requireThat(before?.ready!==1,'D1 history is active');
+  const groups=[];
+  let cursor='';
+  while(true) {
+    const {rows}=await client.query('SELECT chat_id,expires_at FROM group_history_state WHERE chat_id>? ORDER BY chat_id LIMIT ?', [cursor,PAGE]);
+    requireThat(rows.length<=PAGE,'Invalid D1 inventory page');
+    for(const row of rows) {
+      requireThat(typeof row.chat_id==='string'&&row.chat_id>cursor,'Invalid D1 inventory order');
+      cursor=row.chat_id;
+      const history=(await client.query('SELECT name,text,date,timestamp FROM group_history WHERE chat_id=? ORDER BY id LIMIT 201',[cursor])).rows;
+      groups.push({chatId:cursor,expiresAt:row.expires_at,history});
+    }
+    if(rows.length<PAGE) break;
+  }
+  const orphan=await client.query('SELECT 1 FROM group_history h LEFT JOIN group_history_state s ON s.chat_id=h.chat_id WHERE s.chat_id IS NULL LIMIT 1');
+  requireThat(orphan.rows.length===0,'Orphan D1 history rows');
+  const after=await control(client);
+  requireThat(JSON.stringify(before)===JSON.stringify(after),'D1 cutover state changed during export');
+  return prepareSnapshot({inventory:groups.map(g=>g.chatId),groups});
+}
+
+// Initial import only. No replacement/deletion, no activation, no changes
+// to telegram_updates. Partial batches are safe to retry for the same hash.
+// A different snapshot requires an independently reviewed recovery procedure.
+export async function importD1History(client,input,{confirmFrozen=false,approvedSnapshotId,now=Date.now()}={}) {
+  requireThat(confirmFrozen===true&&validHash(approvedSnapshotId),'Explicit frozen snapshot approval required');
+  const source=prepareSnapshot(input);
+  requireThat(source.snapshotId===approvedSnapshotId&&input.snapshotId===source.snapshotId,'Snapshot checksum or approval mismatch');
+  requireThat(Number.isSafeInteger(now)&&now>0,'Invalid clock');
+  // Do not change the approved hash during retry. Expiry is enforced by
+  // Worker reads, and cleanup can remove expired rows after activation.
+  const snapshot=source;
+  for(const g of snapshot.groups) {
+    requireThat(Buffer.byteLength(JSON.stringify(g.history),'utf8')<1800000,'History JSON exceeds safe D1 parameter size');
+  }
+  const state=await control(client);
+  requireThat(state?.ready!==1,'D1 history is active');
+  const existing=await exportD1History(client,{confirmFrozen:true});
+  if(!state) {
+    requireThat(existing.inventory.length===0,'Nonempty D1 target requires separate replacement procedure');
+    await client.query('INSERT INTO group_history_control(singleton,snapshot_id,ready) VALUES (1,?,0) ON CONFLICT(singleton) DO NOTHING',[snapshot.snapshotId]);
+  }
+  const stage=await control(client);
+  requireThat(stage?.ready===0&&stage.snapshot_id===snapshot.snapshotId,'Different D1 staging snapshot; refuse import');
+  requireThat(existing.inventory.every(id=>snapshot.inventory.includes(id)),'D1 contains unexpected group');
+  // A retry never overwrites rows. Reject any conflicting state or history
+  // before making more changes; the previous partial export is a prefix.
+  for(const group of existing.groups) {
+    const expected=snapshot.groups.find(g=>g.chatId===group.chatId);
+    requireThat(group.expiresAt===expected.expiresAt&&group.history.length<=expected.history.length&&JSON.stringify(group.history)===JSON.stringify(expected.history.slice(0,group.history.length)),'Staged history conflicts with approved snapshot');
+  }
+  const guard='EXISTS (SELECT 1 FROM group_history_control WHERE singleton=1 AND ready=0 AND snapshot_id=?)';
+  for(const group of snapshot.groups) {
+    await client.query('INSERT INTO group_history_state(chat_id,expires_at) SELECT ?,? WHERE '+guard+' ON CONFLICT(chat_id) DO NOTHING',[group.chatId,group.expiresAt,snapshot.snapshotId]);
+    if(group.history.length) {
+      await client.query("INSERT INTO group_history(chat_id,entry_key,name,text,date,timestamp) SELECT ?, 'legacy:'||j.key, json_extract(j.value,'$.name'), json_extract(j.value,'$.text'), json_extract(j.value,'$.date'), json_extract(j.value,'$.timestamp') FROM json_each(?) j WHERE "+guard+" AND EXISTS (SELECT 1 FROM group_history_state WHERE chat_id=?) ORDER BY CAST(j.key AS INTEGER) ON CONFLICT(chat_id,entry_key) DO NOTHING",[group.chatId,JSON.stringify(group.history),snapshot.snapshotId,group.chatId]);
+    }
+  }
+  const verified=await exportD1History(client,{confirmFrozen:true});
+  const final=await control(client);
+  requireThat(final?.ready===0&&final.snapshot_id===snapshot.snapshotId&&verified.snapshotId===snapshot.snapshotId,'D1 verification failed; leave processing disabled');
+  return {snapshotId:verified.snapshotId,groups:verified.groups.length,rows:verified.groups.reduce((n,g)=>n+g.history.length,0),ready:false};
+}
