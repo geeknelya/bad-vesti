@@ -275,4 +275,101 @@ try{
  await schedule.tick('0 18 * * *');
  check('paused evening cron creates no claims or external sends',schedule.deliveries.length===0&&schedule.database.prepare('SELECT count(*) n FROM daily_vesti_attempts').get().n===0);
 }finally{schedule.database.close();}
+// Operation journal fault-injection. Deferred promises let the test pause
+// precisely during an awaited external effect instead of relying on timers.
+function deferred(){
+ let resolve,reject;const promise=new Promise((yes,no)=>{resolve=yes;reject=no;});
+ return {promise,resolve,reject};
+}
+function journalFixture(){
+ const {sql:database,db:binding}=makeLocalD1();
+ database.prepare('INSERT INTO group_history_control(singleton,snapshot_id,ready,generation) VALUES (1,?,1,1)').run('d'.repeat(64));
+ const pending=()=>database.prepare('SELECT kind,uncertain FROM group_history_operations ORDER BY operation_id').all();
+ const claims=()=>database.prepare('SELECT count(*) n FROM telegram_updates').get().n;
+ const pause=()=>database.exec('UPDATE group_history_control SET ready=0');
+ let fault='',calls=0,sends=0,sendBarrier=null,healthBarrier=null;
+ const counted={prepare(q){
+  const stmt=binding.prepare(q);
+  return {bind(...args){const bound=stmt.bind(...args);return {...bound,async run(){
+   if(fault==='finish-before'&&q.startsWith('DELETE FROM group_history_operations'))throw Error('synthetic completion failure');
+   const result=await bound.run();
+   if(fault==='admit-ack'&&q.startsWith('INSERT INTO group_history_operations'))throw Error('synthetic lost admission ack');
+   if(fault==='finish-ack'&&q.startsWith('DELETE FROM group_history_operations'))throw Error('synthetic lost completion ack');
+   return result;
+  }};}};
+ },batch:statements=>binding.batch(statements)};
+ const net=async(url,opts={})=>{
+  calls++;
+  if(url.endsWith('/getMe'))return ok({id:99,username:'Test_bot'});
+  if(url.endsWith('/getWebhookInfo')){
+   if(healthBarrier){healthBarrier.entered.resolve();await healthBarrier.release.promise;}
+   return ok({url:'https://example.invalid/',pending_update_count:0});
+  }
+  if(url.includes('generativelanguage.googleapis.com'))return {ok:true,json:async()=>({name:'models/synthetic'})};
+  if(url.endsWith('/sendMessage')){
+   sends++;
+   if(sendBarrier){sendBarrier.entered.resolve();await sendBarrier.release.promise;}
+   return ok({message_id:sends});
+  }
+  throw Error('Unexpected mocked endpoint');
+ };
+ const storage=new Map();
+ const e={BOT_TOKEN:'synthetic',GEMINI_API_KEY:'synthetic',WEBHOOK_SECRET:'synthetic',BAD_VESTI_DB:counted,CHAT_HISTORY:{
+  async get(k,type){const v=storage.get(k)??null;return type==='json'&&v!==null?JSON.parse(v):v;},
+  async put(k,v){storage.set(k,v);if(fault==='kv-ack')throw Error('synthetic lost KV acknowledgment');}
+ }};
+ const instance=new Function('fetch','console',source.replace('export default {','const worker = {')+'\nreturn worker;')(net,{log(){},warn(){},error(){}});
+ const req=(id,text='/chatid')=>instance.fetch(new Request('https://example.invalid/',{method:'POST',headers:{'X-Telegram-Bot-Api-Secret-Token':'synthetic'},body:JSON.stringify({update_id:id,message:{chat:{id:123,type:'private'},from:{id:123,first_name:'Test'},message_id:id,text}})}),e);
+ const cron=async()=>{const jobs=[];await instance.scheduled({cron:'*/15 * * * *',scheduledTime:Date.parse('2026-12-12T12:00:00Z')},e,{waitUntil(p){jobs.push(p);}});await Promise.all(jobs);};
+ return {database,pending,claims,pause,req,cron,storage,counts:()=>({calls,sends}),fault(v){fault=v;},holdSend(){return sendBarrier={entered:deferred(),release:deferred()};},holdHealth(){return healthBarrier={entered:deferred(),release:deferred()};}};
+}
+{
+ const j=journalFixture(),barrier=j.holdSend();
+ try{
+  const running=j.req(1);await barrier.entered.promise;
+  check('webhook remains registered throughout external send',j.pending().length===1&&j.pending()[0].kind==='webhook'&&j.claims()===1);
+  j.pause();const before=j.counts();
+  check('paused webhook cannot admit a second request',(await j.req(2)).status===503&&j.claims()===1&&JSON.stringify(j.counts())===JSON.stringify(before));
+  check('paused webhook still has unfinished record until send completes',j.pending().length===1);
+  barrier.release.resolve();
+  check('completed admitted webhook removes its own journal record',(await running).status===200&&j.pending().length===0);
+ }finally{barrier.release.resolve();j.database.close();}
+}
+{
+ const j=journalFixture(),barrier=j.holdHealth();
+ try{
+  const running=j.cron();await barrier.entered.promise;
+  j.pause();
+  check('health cron remains registered while external branch is outstanding',j.pending().length===1&&j.pending()[0].kind==='cron');
+  await j.cron();
+  check('paused cron does not create another admission',j.pending().length===1);
+  barrier.release.resolve();await running;
+  check('cron removes record only after all branches finish',j.pending().length===0&&j.storage.has('diagnostics:last'));
+ }finally{barrier.release.resolve();j.database.close();}
+}
+for(const mode of ['admit-ack','finish-before','finish-ack']){
+ const j=journalFixture();
+ try{
+  j.fault(mode);
+  const response=await j.req(1);
+  if(mode==='admit-ack'){
+   check('lost admission ack blocks webhook before claim or external effect',response.status===503&&j.claims()===0&&j.counts().calls===0&&j.pending().length===1);
+  }else if(mode==='finish-before'){
+   check('failed journal deletion leaves blocking record without releasing claim',response.status===200&&j.pending().length===1&&j.claims()===1&&j.counts().sends===1);
+  }else{
+   check('lost completion ack after committed deletion leaves no active record',response.status===200&&j.pending().length===0&&j.claims()===1&&j.counts().sends===1);
+  }
+  j.pause();j.fault('');
+  check('paused fault scenario admits no new work: '+mode,(await j.req(2)).status===503);
+ }finally{j.database.close();}
+}
+{
+ const j=journalFixture();
+ try{
+  j.fault('kv-ack');await j.cron();
+  check('lost KV write acknowledgment retains uncertain cron record',j.storage.has('diagnostics:last')&&j.pending().length===1&&j.pending()[0].uncertain===1);
+  j.pause();j.fault('');await j.cron();
+  check('uncertain journal record is not automatically deleted',j.pending().length===1&&j.pending()[0].uncertain===1);
+ }finally{j.database.close();}
+}
 console.log(`\n${passed}/${passed} local mock checks passed. Expected synthetic error logs: ${errors.length}. No network calls. No production changes.`);
