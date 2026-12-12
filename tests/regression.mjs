@@ -1,0 +1,93 @@
+// Handover regression suite, newly created. All service calls are mocked.
+// Does not use real credentials, production chat history, or network.
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const source = fs.readFileSync(path.join(root,'worker.js'),'utf8');
+const records = new Map(), sent = [], metrics = [], calls = [], errors = [], events=[];
+let aiError=false, aiText='Тестовый ответ.', metadataError=false, telegramError=false, sendError=false, webhook='https://bad-vesti.gudkovm393.workers.dev', random=0.05;
+const ok = result => ({ok:true,status:200,json:async()=>({ok:true,result})});
+const fail = (status,message) => ({ok:false,status,json:async()=>({ok:false,error:{message}})});
+const fakeFetch = async (url, opts={}) => {
+  calls.push({url,opts});
+  if(url.includes('/analytics_engine/sql')) return {ok:true,status:200,json:async()=>({data:[{event:'incoming_text',n:12},{event:'telegram_sent',n:5},{event:'gemini_request',n:5},{event:'gemini_success',n:4,ms:6000},{event:'gemini_error',n:1,ms:100}]})};
+  if(url.includes(':generateContent')) return aiError?fail(429,'synthetic quota'): {ok:true,status:200,json:async()=>({candidates:[{content:{parts:[{text:aiText}]}}]})};
+  if(url.includes('generativelanguage.googleapis.com')) return metadataError?fail(404,'synthetic missing model'):{ok:true,status:200,json:async()=>({name:'models/synthetic'})};
+  const method=url.split('/').at(-1);
+  if(method==='getMe') return telegramError?fail(401,'synthetic auth'):ok({id:99,username:'Test_bot'});
+  if(method==='getWebhookInfo') return ok({url:webhook,pending_update_count:0});
+  if(method==='setWebhook'){webhook=JSON.parse(opts.body).url;return ok(true);}
+  if(method==='sendMessage'){if(sendError)return fail(500,'synthetic send');sent.push(JSON.parse(opts.body));return ok({message_id:sent.length});}
+  if(method==='sendChatAction'||method==='answerCallbackQuery')return ok(true);
+  throw Error('Unexpected mocked fetch method: '+method);
+};
+const KV={
+  async get(k,type){const v=records.get(k)?.value??null;return type==='json'&&v!==null?JSON.parse(v):v;},
+  async put(k,v,options={}){records.set(k,{value:String(v),options});},
+  async list({prefix}){return{keys:[...records.keys()].filter(k=>k.startsWith(prefix)).map(name=>({name})),list_complete:true};}
+};
+const math=Object.create(Math); math.random=()=>random;
+const mockConsole={log(...a){events.push(a);},warn(...a){events.push(a);},error(...a){errors.push(a.map(String).join(' '));}};
+class MockResponse {constructor(body,opts={}){this.body=body;this.status=opts.status||200;}}
+// Exact production file is not edited; only the entry declaration is replaced in the test runtime.
+const compiled=new Function('fetch','console','AbortSignal','Response','Math',source.replace('export default {','const worker = {')+'\nreturn {worker,checkHealth,runHealth,generateWithGemini,sendTelegram,statisticsText,getStatistics,getMoscowDayKey,cleanPrediction};');
+const mod=compiled(fakeFetch,mockConsole,{timeout(){}},MockResponse,math);
+const env={BOT_TOKEN:'test-token',GEMINI_API_KEY:'test-key',CHAT_HISTORY:KV,AUTO_CHAT_IDS:'-5497814989',ADMIN_USER_ID:'123',CF_ACCOUNT_ID:'0123456789abcdef0123456789abcdef',ANALYTICS_READ_TOKEN:'test-read',VESTI_METRICS:{writeDataPoint(x){metrics.push(x);}}};
+let idCounter=0,passed=0;
+function check(label,condition){assert.ok(condition,label);console.log('PASS '+label);passed++;}
+async function req(update,secret='test-secret') {return mod.worker.fetch({method:'POST',headers:{get:()=>secret},json:async()=>update},env);}
+async function msg(text,{id=-5497814989,user=7,type='group',reply,fromBot=false}={}){return req({message:{chat:{id,type,title:'Synthetic group'},from:{id:user,first_name:'Тест',is_bot:fromBot},message_id:++idCounter,date:Math.floor(Date.now()/1000),text,...(reply?{reply_to_message:{from:{id:99},text:reply}}:{})}});}
+const cb=(id,data,chatId=id,type='private',secret='test-secret')=>req({callback_query:{id:'cb',from:{id},message:{chat:{id:chatId,type}},data}},secret);
+async function cron(cron){const jobs=[];await mod.worker.scheduled({cron},env,{waitUntil(p){jobs.push(p);}});await Promise.all(jobs);return jobs.length;}
+const countCalls = part=>calls.filter(x=>x.url.includes(part)).length;
+
+check('GET liveness text', (await mod.worker.fetch({method:'GET'},env)).body==='Bad Vesti is alive 😈');
+check('missing configuration returns 500',(await mod.worker.fetch({method:'POST'},{})).status===500);
+check('malformed JSON returns 400',(await mod.worker.fetch({method:'POST',json:async()=>{throw Error('bad json');}},env)).status===400);
+await msg('/admin',{id:123,user:123,type:'private'});check('admin fail-closed without secret',sent.length===0);
+await msg('Бэд, запомни пиццу');check('name reply and isolated dialogue memory',records.has('dialogue:-5497814989:7'));
+await msg('Бэд, что запомнил?');check('name reply uses stored dialogue',sent.length===2&&JSON.parse(calls.filter(x=>x.url.includes(':generateContent')).at(-1).opts.body).contents[0].parts[0].text.includes('пиццу'));
+check('dialogue TTL 86400',records.get('dialogue:-5497814989:7').options.expirationTtl===86400);
+await msg('@Test_bot привет');await msg('Продолжай',{reply:'ответ'});check('mention and reply routing',sent.length===4);
+await msg('/zodiac 05.05');check('zodiac stored',await KV.get('zodiac:7')==='Телец');
+let genBefore=countCalls(':generateContent');await msg('/goroskop');check('horoscope cooldown stored',records.has('cooldown:goroskop:7'));
+await msg('/goroskop');check('repeat horoscope no generation',countCalls(':generateContent')===genBefore+1);
+await msg('/predskazanie');await msg('/predskazanie');check('prediction history and no daily limit',JSON.parse(await KV.get('predictions:7')).length===2);
+check('prediction cleaner limits 30 words',mod.cleanPrediction(Array.from({length:40},()=> 'слово').join(' ')).split(/\s+/).length===30);
+check('prediction history TTL',records.get('predictions:7').options.expirationTtl===2592000);
+const historyBefore=await KV.get('chat_messages:-5497814989');await msg('/vesti коротко');check('manual Vesti keeps history and no auto sent flag',await KV.get('chat_messages:-5497814989')===historyBefore&&![...records.keys()].some(k=>k.startsWith('auto_vesti_sent:')));
+genBefore=countCalls(':generateContent');await msg('/chatid');check('chatid no generation',sent.at(-1).text.includes('-5497814989')&&countCalls(':generateContent')===genBefore);
+await msg('Обычная смешная реплика');check('opt-in spontaneous reply',records.has('auto_chat_last:-5497814989'));
+let before=sent.length;await msg('Продолжение беседы');check('cooldown prevents next spontaneous reply',sent.length===before);
+await msg('Другая группа',{id:-999});check('unapproved group not joined',sent.length===before);
+await msg('bot text',{fromBot:true});check('bot message ignored',sent.length===before);
+await KV.put('auto_chat_last:-5497814989',String(Date.now()-16*60000));aiText='SKIP';await msg('Другая смешная реплика');check('SKIP produces no chat reply',sent.length===before);aiText='Тестовый ответ.';
+check('evening cron dispatches daily Vesti',await cron('0 18 * * *')===1&&sent.some(x=>x.text.startsWith('🌙 ВЕЧЕРНИЕ ВЕСТИ')));
+before=sent.length;await cron('0 18 * * *');check('evening sent markers prevent immediate repeat',sent.length===before);
+check('health cron writes status',await cron('*/15 * * * *')===1&&JSON.parse(await KV.get('diagnostics:last')).kv==='ok');
+check('unknown cron does not run',await cron('unknown')===0);
+env.WEBHOOK_SECRET='test-secret';before=sent.length;
+check('wrong webhook secret denied',(await req({},'wrong')).status===403);
+await msg('/admin',{id:123,user:123,type:'private'});check('authorized admin menu three buttons',sent.at(-1).reply_markup.inline_keyboard.length===3);
+await msg('/admin',{id:456,user:456,type:'private'});await msg('/admin',{user:123});await cb(456,'admin:stats');await cb(123,'admin:stats',-99,'group');check('non-owner and group admin access denied',sent.length===before+1);
+await msg('/status',{id:123,user:123,type:'private'});check('standalone status hidden even for owner',sent.length===before+1);
+await cb(123,'admin:status');check('authorized diagnostics callback',sent.at(-1).text.includes('диагностика')&&sent.at(-1).text.includes('KV: ok'));
+await cb(123,'admin:stats');check('analytics weighted aggregation',sent.at(-1).text.includes('80.0%')&&sent.at(-1).text.includes('1.50 сек.'));
+let queries=countCalls('/analytics_engine/sql');await cb(123,'admin:stats');check('stats cache avoids immediate SQL request',countCalls('/analytics_engine/sql')===queries);
+check('missing analytics settings handled',await mod.getStatistics({})===null);
+check('empty stats report safe',mod.statisticsText({day:'synthetic',rows:[]}).includes('нет данных'));
+webhook='';let r=await mod.checkHealth(env,true);check('auto repair off by default',r.webhook==='missing'&&!r.repaired);
+env.AUTO_REPAIR_WEBHOOK='true';webhook='https://other.invalid';r=await mod.checkHealth(env,true);check('repair never overwrites nonempty webhook',r.webhook==='mismatch'&&!r.repaired);
+webhook='';r=await mod.checkHealth(env,false);check('manual health never repairs',r.webhook==='missing'&&!r.repaired);
+r=await mod.checkHealth(env,true);check('opt-in repair of missing webhook',r.repaired&&r.webhook==='ok');
+check('repair preserves pending updates',JSON.parse(calls.filter(x=>x.url.endsWith('/setWebhook')).at(-1).opts.body).drop_pending_updates===false);
+env.HEALTH_ALERT_CHAT_ID='123';metadataError=true;await mod.runHealth(env);check('health change sends mock alert',sent.at(-1).text.includes('Изменение состояния систем'));
+before=sent.length;await mod.runHealth(env);check('unchanged unhealthy state does not repeat alert in mock',sent.length===before);
+metadataError=false;await mod.runHealth(env);check('health recovery sends mock alert',sent.at(-1).text.includes('Системы восстановлены'));
+aiError=true;await msg('Бэд, привет');check('Gemini error metric and friendly fallback',metrics.some(x=>x.blobs[0]==='gemini_error')&&sent.at(-1).text.includes('недоступны'));
+aiError=false;sendError=true;try{await mod.sendTelegram(env,123,'synthetic');assert.fail('expected error');}catch(e){if(e.code==='ERR_ASSERTION')throw e;}sendError=false;check('Telegram failure metric',metrics.some(x=>x.blobs[0]==='telegram_error'));
+check('metric schema carries no user ID/text',metrics.every(x=>x.blobs.length===1&&x.indexes.length===1&&x.indexes[0]==='bad-vesti'&&x.doubles.length===1));
+check('metrics optional when binding absent',await mod.generateWithGemini({...env,VESTI_METRICS:undefined},'test')==='Тестовый ответ.');
+console.log(`\n${passed}/${passed} local mock checks passed. Expected synthetic error logs: ${errors.length}. No network calls. No production changes.`);
