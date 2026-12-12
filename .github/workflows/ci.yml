@@ -38,5 +38,7 @@ jobs:
         run: node tests/regression.mjs
       - name: Test D1 deduplication (local SQLite)
         run: node tests/deduplication.mjs
+      - name: Test group history (local SQLite)
+        run: node tests/group-history.mjs
       - name: Wrangler dry-run (no deployment)
         run: npx --yes wrangler@4.173.1 deploy --dry-run --outdir "$RUNNER_TEMP/bad-vesti-dry-run"
