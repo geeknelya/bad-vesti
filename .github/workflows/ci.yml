@@ -1,0 +1,40 @@
+name: BAD VESTI CI
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Regression and build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      WRANGLER_SEND_METRICS: 'false'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Check JavaScript syntax
+        run: |
+          node --version
+          node --input-type=module --check < worker.js
+          node --check tests/regression.mjs
+      - name: Run regression tests
+        run: node tests/regression.mjs
+      - name: Wrangler dry-run (no deployment)
+        run: npx --yes wrangler@4.173.1 deploy --dry-run --outdir "$RUNNER_TEMP/bad-vesti-dry-run"
