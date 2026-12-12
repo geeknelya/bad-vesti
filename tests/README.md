@@ -11,6 +11,7 @@ node --input-type=module --check < worker.js
 node tests/regression.mjs
 node tests/deduplication.mjs
 node tests/group-history.mjs
+node tests/history-snapshot.mjs
 ```
 
 Ожидаемый результат на исходной версии 2.2: 46/46 локальных проверок, код выхода 0. Синтетические ошибки в mock-сценариях ожидаемы.
@@ -21,6 +22,14 @@ node tests/group-history.mjs
 
 D1 проверяется через встроенный `node:sqlite` (Node.js 22.13+), без удалённой базы. Схема берётся из `migrations/0001_telegram_updates.sql`. Тесты не подтверждают поведение сетевого слоя D1. Регистрация до обработки обеспечивает at-most-once в пределах срока хранения записи, но авария после регистрации или потеря подтверждения записи может оставить обновление без ответа. Миграция в production выполняется отдельно, не CI.
 
-## Group history migration
+## Контролируемый перенос истории групп (PR №7)
 
-Apply `migrations/0002_group_history.sql` to production D1 separately before deploying this Worker. CI never applies remote migrations. The first new group message imports the existing KV array in a D1 batch, with a persistent marker preventing repeat imports. KV history is left untouched and will expire under its existing TTL. Active D1 history expires seven days after the latest save; expired rows are cleaned by the existing health cron. Tests use synthetic data and transactional SQLite, not distributed D1/KV. A failed save can still lose an individual message because the webhook ID has already been claimed. Before rollback, pause incoming processing and restore active D1 history to KV with its remaining TTL, then switch code; do not simply roll back the Worker and assume new history is visible. This restoration procedure has not yet been implemented or tested and is a release blocker.
+Автоматического импорта KV при первом сообщении больше нет. Новый Worker допускает обработку только при ready=1 и корректном формате snapshot_id в group_history_control. Это операционный предохранитель, а не самостоятельное доказательство полноты снимка.
+
+scripts/history-snapshot.mjs проверяет переданный список групп и массивы, рассчитывает SHA-256, репетирует транзакционный импорт/экспорт в локальной SQLite и формирует план возврата истории в KV. Не читает рабочую KV, не вызывает API и не меняет production. tests/history-snapshot.mjs репетирует перенос, отключённое состояние, восстановление KV на mock и повторный импорт после работы старой версии.
+
+До релиза обязательны отдельное согласование и отрепетированная процедура: остановить старых писателей и дождаться завершения операций; получить полный проверенный снимок KV с абсолютными сроками; применить схему 0002; перенести снимок в D1; сверить содержимое, порядок, число групп, сроки и хеш; только затем разрешить обработку. Не хранить пользовательские снимки в GitHub или логах. Реальный инструмент получения и применения согласованного снимка ещё не реализован. Отсутствие или устаревание KV-ответа нельзя считать подтверждением отсутствия истории.
+
+Для отката сначала остановить обработку и cron и дождаться завершения начатых операций. Экспортировать D1, восстановить активные KV-ключи с абсолютным сроком, удалить просроченные ключи по проверенному списку, дождаться естественного истечения ключей с остатком менее 60 секунд, сверить результат. Не сбрасывать telegram_updates и не откатывать всю D1. Перед повторным включением D1 получить новый согласованный снимок, включая записи за период отката и ранее известные группы, и сверить его. План обратной загрузки пока локальный; реальные пауза, распространение KV, квоты и процедура переключения остаются блокерами релиза.
+
+Для обычного группового текста история и update_id сохраняются одной транзакцией. Сбой до commit позволяет повторить доставку; потеря подтверждения commit или авария до внешнего ответа всё ещё могут оставить пользователя без ответа. Локальные тесты не доказывают распределённую согласованность Cloudflare или поведение повторных доставок Telegram.
