@@ -11,7 +11,7 @@ const env={BAD_VESTI_DB:db,CHAT_HISTORY:kv};
 const api=new Function('console',source.replace('export default {','const worker = {')+'\nreturn {saveChatMessage,getChatHistory,getStoredGroupHistory,cleanupGroupHistory};')({log(){},warn(){},error(...a){errors.push(a);}});
 const check=(label,condition)=>{assert.ok(condition,label);passed++;console.log('PASS '+label);};
 const now=Date.now(),ttl=7*24*60*60*1000;
-const msg=(chat,id,text='new-'+id,title='Test group')=>({chat:{id,type:'group',title},from:{first_name:'Test'},message_id:id,date:Math.floor(now/1000),text});
+const msg=(chat,id,text='new-'+id,title='Test group')=>({chat:{id:chat,type:'group',title},from:{first_name:'Test'},message_id:id,date:Math.floor(now/1000),text});
 const updateId=(chat,id)=>Math.abs(chat)*100000+id;
 const save=(chat,id,text,title)=>api.saveChatMessage(env,msg(chat,id,text,title),updateId(chat,id));
 const claimed=(chat,id)=>!!sql.prepare('SELECT 1 FROM telegram_updates WHERE update_id=?').get(updateId(chat,id));
