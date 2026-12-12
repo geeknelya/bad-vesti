@@ -34,7 +34,7 @@ class MockResponse {constructor(body,opts={}){this.body=body;this.status=opts.st
 // Exact production file is not edited; only the entry declaration is replaced in the test runtime.
 const compiled=new Function('fetch','console','AbortSignal','Response','Math',source.replace('export default {','const worker = {')+'\nreturn {worker,checkHealth,runHealth,generateWithGemini,sendTelegram,statisticsText,getStatistics,getMoscowDayKey,cleanPrediction};');
 const mod=compiled(fakeFetch,mockConsole,{timeout(){}},MockResponse,math);
-const env={BOT_TOKEN:'test-token',GEMINI_API_KEY:'test-key',CHAT_HISTORY:KV,AUTO_CHAT_IDS:'-5497814989',ADMIN_USER_ID:'123',CF_ACCOUNT_ID:'0123456789abcdef0123456789abcdef',ANALYTICS_READ_TOKEN:'test-read',VESTI_METRICS:{writeDataPoint(x){metrics.push(x);}}};
+const env={BOT_TOKEN:'test-token',GEMINI_API_KEY:'test-key',WEBHOOK_SECRET:'test-secret',CHAT_HISTORY:KV,AUTO_CHAT_IDS:'-5497814989',ADMIN_USER_ID:'123',CF_ACCOUNT_ID:'0123456789abcdef0123456789abcdef',ANALYTICS_READ_TOKEN:'test-read',VESTI_METRICS:{writeDataPoint(x){metrics.push(x);}}};
 let idCounter=0,passed=0;
 function check(label,condition){assert.ok(condition,label);console.log('PASS '+label);passed++;}
 async function req(update,secret='test-secret') {return mod.worker.fetch({method:'POST',headers:{get:()=>secret},json:async()=>update},env);}
@@ -45,8 +45,21 @@ const countCalls = part=>calls.filter(x=>x.url.includes(part)).length;
 
 check('GET liveness text', (await mod.worker.fetch({method:'GET'},env)).body==='Bad Vesti is alive 😈');
 check('missing configuration returns 500',(await mod.worker.fetch({method:'POST'},{})).status===500);
-check('malformed JSON returns 400',(await mod.worker.fetch({method:'POST',json:async()=>{throw Error('bad json');}},env)).status===400);
-await msg('/admin',{id:123,user:123,type:'private'});check('admin fail-closed without secret',sent.length===0);
+check('malformed JSON returns 400',(await mod.worker.fetch({method:'POST',headers:{get:()=>env.WEBHOOK_SECRET},json:async()=>{throw Error('bad json');}},env)).status===400);
+const securitySnapshot=()=>JSON.stringify([records.size,sent.length,metrics.length,calls.length]);
+const beforeSecurity=securitySnapshot();
+let jsonReads=0;
+const blockedRequest=(secret)=>({method:'POST',headers:{get:()=>secret},json:async()=>{jsonReads++;return {message:{chat:{id:123,type:'private'},from:{id:123,first_name:'Test'},message_id:1,text:'/admin'}};}});
+for(const [label,value] of [['missing',undefined],['empty',''],['whitespace','   ']]){
+  check(label+' configured webhook secret rejects POST',(await mod.worker.fetch(blockedRequest('test-secret'),{...env,WEBHOOK_SECRET:value})).status===500);
+}
+check('admin fail-closed without secret',sent.length===0);
+check('missing webhook header denied',(await mod.worker.fetch(blockedRequest(null),env)).status===403);
+check('empty webhook header denied',(await mod.worker.fetch(blockedRequest(''),env)).status===403);
+check('incorrect webhook header denied before JSON',(await mod.worker.fetch(blockedRequest('wrong'),env)).status===403);
+check('rejected POSTs have no body reads or service side effects',jsonReads===0&&securitySnapshot()===beforeSecurity);
+check('GET liveness without configured secret',(await mod.worker.fetch({method:'GET'},{...env,WEBHOOK_SECRET:undefined})).body==='Bad Vesti is alive 😈');
+check('correct webhook secret accepts POST',(await req({})).status===200);
 await msg('Бэд, запомни пиццу');check('name reply and isolated dialogue memory',records.has('dialogue:-5497814989:7'));
 await msg('Бэд, что запомнил?');check('name reply uses stored dialogue',sent.length===2&&JSON.parse(calls.filter(x=>x.url.includes(':generateContent')).at(-1).opts.body).contents[0].parts[0].text.includes('пиццу'));
 check('dialogue TTL 86400',records.get('dialogue:-5497814989:7').options.expirationTtl===86400);
