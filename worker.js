@@ -512,71 +512,104 @@ async function getRegisteredGroups(env) {
   return result.results.map(row => ({chatId: Number(row.chat_id)}));
 }
 
-async function sendAutomaticVesti(env, group) {
-  const chatId = group.chatId;
-  const today = getMoscowDayKey();
-  const sentKey = `auto_vesti_sent:${chatId}:${today}`;
-
-  if (await env.CHAT_HISTORY.get(sentKey)) {
-    console.log("Automatic Vesti already sent:", chatId);
-    return;
-  }
-
-  const allMessages = await getStoredGroupHistory(env, chatId);
-
-  const todayMessages = allMessages.filter(item =>
-    item.timestamp &&
-    getMoscowDateFromTimestamp(item.timestamp) === today
-  );
-
-  if (todayMessages.length === 0) {
-    console.log("No messages today:", chatId);
-    return;
-  }
-
-  const prompt = buildVestiPrompt(
-    todayMessages,
-    "Это автоматический вечерний выпуск за сегодняшний день. Подведи самые интересные итоги переписки."
-  );
-
-  const answer = await generateWithGemini(env, prompt);
-
-  await sendTelegram(
-    env,
-    chatId,
-    `🌙 ВЕЧЕРНИЕ ВЕСТИ\n\n${answer}`
-  );
-
-  // Отмечаем отправку только после успешной отправки в Telegram.
-  await env.CHAT_HISTORY.put(sentKey, "sent", {
-    expirationTtl: 2 * 24 * 60 * 60
-  });
-
-  console.log("Automatic Vesti sent:", chatId);
+// Bound each invocation even on Workers Free. The existing health cron
+// continues the remaining groups during the same Moscow evening.
+const DAILY_GROUP_LIMIT = 10;
+const DAILY_CRON = "0 18 * * *";
+function dailyWindow(controller, now = Date.now()) {
+  // Synthetic direct calls may omit scheduledTime; real cron has a timestamp.
+  const scheduled = controller.scheduledTime;
+  const today = getMoscowDateFromTimestamp(now);
+  if (!Number.isSafeInteger(scheduled)) return controller.cron === DAILY_CRON ? today : null;
+  if (getMoscowDateFromTimestamp(scheduled) !== today) return null;
+  const hour = new Date(now).getUTCHours();
+  const scheduledHour = new Date(scheduled).getUTCHours();
+  return hour >= 18 && hour < 21 && scheduledHour >= 18 && scheduledHour < 21 ? today : null;
 }
 
-async function runDailyVesti(env) {
-  console.log("Starting daily Vesti");
-
-  let groups;
-  try { groups = await getRegisteredGroups(env); }
-  catch (_) { console.error("Daily Vesti group inventory unavailable"); return; }
-  console.log("Active history groups:", groups.length);
-
-  for (const group of groups) {
-    try {
-      await sendAutomaticVesti(env, group);
-    } catch (error) {
-      console.error(
-        "Automatic Vesti failed for group:",
-        group.chatId,
-        error
-      );
-    }
+async function getDailyCandidates(env, today) {
+  const start = Date.parse(today+"T00:00:00+03:00");
+  const end = start + 86400000;
+  const result = await env.BAD_VESTI_DB.prepare(
+    "SELECT chat_id FROM group_history_state INDEXED BY idx_group_history_expiry WHERE expires_at > ? AND NOT EXISTS (SELECT 1 FROM daily_vesti_attempts a WHERE a.day=? AND a.chat_id=group_history_state.chat_id) AND EXISTS (SELECT 1 FROM group_history h WHERE h.chat_id=group_history_state.chat_id AND h.timestamp>=? AND h.timestamp<?) ORDER BY expires_at,chat_id LIMIT ?"
+  ).bind(Date.now(),today,start,end,DAILY_GROUP_LIMIT).all();
+  if (result?.success !== true || !Array.isArray(result.results) || result.results.length > DAILY_GROUP_LIMIT) throw new Error("Daily Vesti inventory unavailable");
+  const ids=result.results.map(row=>row.chat_id);
+  if(ids.some(id=>typeof id!=="string"||!/^-[1-9]\d*$/.test(id)||!Number.isSafeInteger(Number(id)))||new Set(ids).size!==ids.length) throw new Error("Invalid daily inventory");
+  if(!ids.length)return [];
+  const history=await env.BAD_VESTI_DB.prepare(
+    "SELECT h.chat_id,h.name,h.text,h.date,h.timestamp FROM group_history h JOIN group_history_state s ON s.chat_id=h.chat_id WHERE h.chat_id IN ("+ids.map(()=>"?").join(",")+") AND s.expires_at>? AND h.timestamp>=? AND h.timestamp<? ORDER BY h.chat_id,h.id"
+  ).bind(...ids,Date.now(),start,end).all();
+  if(history?.success!==true||!Array.isArray(history.results)||history.results.length>ids.length*200)throw new Error("Daily Vesti history unavailable");
+  const byGroup=new Map(ids.map(id=>[id,[]]));
+  for(const row of history.results){
+    const list=byGroup.get(row.chat_id);
+    if(!list||list.length>=200)throw new Error("Invalid daily history result");
+    list.push({name:row.name,text:row.text,date:row.date,timestamp:row.timestamp});
   }
+  return ids.map(id=>({chatId:Number(id),history:byGroup.get(id)})).filter(g=>g.history.length);
+}
 
-  console.log("Daily Vesti finished");
-}function getMoscowDayKey() {
+async function claimDailyVesti(env, chatId, today, gate) {
+  const result=await env.BAD_VESTI_DB.prepare(
+    "INSERT INTO daily_vesti_attempts(day,chat_id,attempted_at,status) SELECT ?,?,?,'claimed' WHERE "+HISTORY_WRITE_GATE+" ON CONFLICT(day,chat_id) DO NOTHING"
+  ).bind(today,String(chatId),Date.now(),...historyGateParams(gate)).run();
+  if(result?.success!==true||![0,1].includes(result.meta?.changes))throw new Error("Daily Vesti claim failed");
+  return result.meta.changes===1;
+}
+
+async function finishDailyVesti(env, chatId, today, status) {
+  try {
+    const result=await env.BAD_VESTI_DB.prepare(
+      "UPDATE daily_vesti_attempts SET status=? WHERE day=? AND chat_id=? AND status='claimed'"
+    ).bind(status,today,String(chatId)).run();
+    if(result?.success!==true||result.meta?.changes!==1)throw new Error("Daily result not recorded");
+  } catch (_) {markOperationUncertain(env);console.error("Daily Vesti completion uncertain");}
+}
+
+async function sendAutomaticVesti(env, group, today, gate) {
+  const chatId=group.chatId;
+  // No cross-day sends. Never automatically retry a claimed attempt,
+  // even when an external send may have succeeded but its ack was lost.
+  if(getMoscowDayKey()!==today)return;
+  if(!(await claimDailyVesti(env,chatId,today,gate)))return;
+  let status="failed";
+  try {
+    const sentKey=`auto_vesti_sent:${chatId}:${today}`;
+    // Retain compatibility with markers written by the previous version.
+    if(await env.CHAT_HISTORY.get(sentKey)){status="skipped";return;}
+    const prompt=buildVestiPrompt(group.history,
+      "Это автоматический вечерний выпуск за сегодняшний день. Подведи самые интересные итоги переписки.");
+    const answer=await generateWithGemini(env,prompt);
+    if(getMoscowDayKey()!==today||!answer.trim())return;
+    await sendTelegram(env,chatId,`🌙 ВЕЧЕРНИЕ ВЕСТИ\n\n${answer}`);
+    status="sent";
+    await env.CHAT_HISTORY.put(sentKey,"sent",{expirationTtl:2*24*60*60});
+  } finally {await finishDailyVesti(env,chatId,today,status);}
+}
+
+async function runDailyVesti(env, today, gate) {
+  let groups;
+  try {groups=await getDailyCandidates(env,today);}
+  catch (_) {console.error("Daily Vesti group inventory unavailable");return;}
+  for(const group of groups){
+    try {await sendAutomaticVesti(env,group,today,gate);}
+    catch (_) {console.error("Automatic Vesti attempt failed");}
+  }
+  console.log("Daily Vesti batch finished",groups.length);
+}
+
+async function cleanupDailyAttempts(env,gate) {
+  try {
+    const cutoff=getMoscowDateFromTimestamp(Date.now()-7*86400000);
+    const result=await env.BAD_VESTI_DB.prepare(
+      "DELETE FROM daily_vesti_attempts WHERE rowid IN (SELECT rowid FROM daily_vesti_attempts WHERE day<? ORDER BY day LIMIT 500) AND "+HISTORY_WRITE_GATE
+    ).bind(cutoff,...historyGateParams(gate)).run();
+    if(result?.success!==true)throw new Error("Daily cleanup failed");
+  } catch (_) {console.error("Daily Vesti cleanup failed");}
+}
+
+function getMoscowDayKey() {
   const parts = new Intl.DateTimeFormat("en-CA", {
     timeZone: "Europe/Moscow",
     year: "numeric",
@@ -1279,9 +1312,11 @@ export default {
     env = operation.env;
     ctx.waitUntil((async () => {
       try {
+        const today=dailyWindow(controller);
         const jobs = controller.cron === HEALTH_CRON
-          ? [runHealth(env), cleanupTelegramUpdates(env, operation.gate), cleanupGroupHistory(env, operation.gate)]
-          : [runDailyVesti(env)];
+          ? [runHealth(env), cleanupTelegramUpdates(env, operation.gate), cleanupGroupHistory(env, operation.gate), cleanupDailyAttempts(env,operation.gate)]
+          : [];
+        if(today)jobs.push(runDailyVesti(env,today,operation.gate));
         // Wait for ALL branches even when one rejects.
         const outcomes = await Promise.allSettled(jobs);
         if (outcomes.some(item => item.status === "rejected")) markOperationUncertain(env);

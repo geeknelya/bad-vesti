@@ -34,3 +34,13 @@ CREATE TABLE IF NOT EXISTS group_history_operations (
   started_at INTEGER NOT NULL,
   uncertain INTEGER NOT NULL DEFAULT 0 CHECK (uncertain IN (0,1))
 );
+
+-- At-most-once evening attempt per Moscow day and group. Keep D1 claims
+-- across compatible Worker rollbacks; do not restore an old database over them.
+CREATE TABLE IF NOT EXISTS daily_vesti_attempts (
+  day TEXT NOT NULL,
+  chat_id TEXT NOT NULL,
+  attempted_at INTEGER NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('claimed','sent','skipped','failed')),
+  PRIMARY KEY(day,chat_id)
+);
