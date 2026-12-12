@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { makeLocalD1 } from './local-d1.mjs';
+import { importLocalHistory } from '../scripts/history-snapshot.mjs';
 
 const {sql,db,failBatchAt}=makeLocalD1();
 const source=fs.readFileSync(new URL('../worker.js',import.meta.url),'utf8');
@@ -19,12 +20,14 @@ const rows=chat=>sql.prepare('SELECT * FROM group_history WHERE chat_id=? ORDER 
 const state=chat=>sql.prepare('SELECT * FROM group_history_state WHERE chat_id=?').get(String(chat));
 const legacy=[{name:'A',text:'old 1',date:'date',timestamp:now-10000},{name:'B',text:'old 2',date:'date',timestamp:now-10000}];
 records.set('chat_messages:-10',structuredClone(legacy));
-check('unmigrated history remains readable',JSON.stringify(await api.getStoredGroupHistory(env,-10))===JSON.stringify(legacy));
-check('reading legacy does not create migration state',!state(-10));
+const imported=importLocalHistory(sql,{inventory:['-10'],groups:[{chatId:'-10',expiresAt:now+600000,history:legacy}]},{now});
+check('verified snapshot is readable before activation',JSON.stringify(await api.getStoredGroupHistory(env,-10))===JSON.stringify(legacy));
+check('import preserves original expiry and remains disabled',state(-10).expires_at===now+600000&&sql.prepare('SELECT ready FROM group_history_control').get().ready===0);
+sql.prepare('UPDATE group_history_control SET ready=1 WHERE snapshot_id=?').run(imported.snapshotId);
 const firstWrites=await Promise.all(Array.from({length:20},(_,i)=>save(-10,i+1)));
 check('all distinct first updates claimed',firstWrites.every(Boolean)&&Array.from({length:20},(_,i)=>claimed(-10,i+1)).every(Boolean));
 check('concurrent first writes all retained',rows(-10).length===22);
-check('legacy imported exactly once',rows(-10).filter(r=>r.entry_key.startsWith('legacy:')).length===2);
+check('legacy snapshot retained exactly once',rows(-10).filter(r=>r.entry_key.startsWith('legacy:')).length===2);
 check('legacy order retained',rows(-10).slice(0,2).map(r=>r.text).join(',')==='old 1,old 2');
 check('legacy KV unchanged',JSON.stringify(records.get('chat_messages:-10'))===JSON.stringify(legacy));
 check('migration state expiry near seven days',state(-10).expires_at>=now+ttl&&state(-10).expires_at<=Date.now()+ttl);
@@ -52,10 +55,10 @@ failBatchAt(3);
 await assert.rejects(save(-30,1),/synthetic batch failure/);
 check('failed import has no update claim',!claimed(-30,1));
 check('failed import rolls back all rows and marker',rows(-30).length===0&&!state(-30));
-check('failed import leaves legacy readable',JSON.stringify(await api.getStoredGroupHistory(env,-30))===JSON.stringify(legacy));
+check('unverified KV is never lazily imported',(await api.getStoredGroupHistory(env,-30)).length===0);
 failBatchAt(-1);
 await save(-30,1);
-check('retry imports entire history once',rows(-30).length===3&&claimed(-30,1));
+check('retry saves only new message once',rows(-30).length===1&&claimed(-30,1));
 const snapshot=JSON.stringify(rows(-30)),oldExpiry=state(-30).expires_at;
 failBatchAt(3);
 await assert.rejects(save(-30,2),/synthetic batch failure/);
