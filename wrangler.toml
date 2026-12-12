@@ -11,6 +11,11 @@ id = "562e61988bb342fd80bb12c3ee7b43d5"
 binding = "VESTI_METRICS"
 dataset = "bad_vesti_metrics"
 
+[[d1_databases]]
+binding = "BAD_VESTI_DB"
+database_name = "bad-vesti-db"
+database_id = "f9450413-5631-430e-8a19-997b66d2d1c4"
+
 [secrets]
 required = ["BOT_TOKEN", "GEMINI_API_KEY", "WEBHOOK_SECRET"]
 

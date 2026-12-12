@@ -1164,10 +1164,35 @@ async function runHealth(env) {
   }
 }
 
+// Keep only update IDs and registration time (Unix milliseconds).
+const UPDATE_RETENTION_MS = 72 * 60 * 60 * 1000;
+
+async function claimTelegramUpdate(env, updateId) {
+  const result = await env.BAD_VESTI_DB.prepare(
+    "INSERT INTO telegram_updates (update_id, received_at) VALUES (?, ?) ON CONFLICT(update_id) DO NOTHING"
+  ).bind(updateId, Date.now()).run();
+  const changes = result?.meta?.changes;
+  if (result?.success !== true || (changes !== 0 && changes !== 1)) {
+    throw new Error("Unexpected D1 registration result");
+  }
+  return changes === 1;
+}
+
+async function cleanupTelegramUpdates(env) {
+  try {
+    const result = await env.BAD_VESTI_DB.prepare(
+      "DELETE FROM telegram_updates WHERE update_id IN (SELECT update_id FROM telegram_updates WHERE received_at < ? ORDER BY received_at LIMIT 500)"
+    ).bind(Date.now() - UPDATE_RETENTION_MS).run();
+    if (result?.success !== true) throw new Error("Unexpected D1 cleanup result");
+  } catch (_) {
+    console.error("D1 update cleanup failed");
+  }
+}
+
 export default {
   async scheduled(controller, env, ctx) {
     console.log("Cron triggered:", controller.cron);
-    if (controller.cron === HEALTH_CRON) ctx.waitUntil(runHealth(env));
+    if (controller.cron === HEALTH_CRON) ctx.waitUntil(Promise.all([runHealth(env), cleanupTelegramUpdates(env)]));
     else if (controller.cron === "0 18 * * *") ctx.waitUntil(runDailyVesti(env));
     else console.warn("Unknown cron; ignored", controller.cron);
   },
@@ -1202,6 +1227,19 @@ export default {
       return new Response("Invalid JSON", {
         status: 400
       });
+    }
+
+    if (!Number.isSafeInteger(update?.update_id) || update.update_id <= 0) {
+      return new Response("Invalid update_id", {status:400});
+    }
+
+    // Claim before metrics, KV, callbacks or external API calls.
+    // Once claimed, never automatically release it: an external send may have succeeded.
+    try {
+      if (!(await claimTelegramUpdate(env, update.update_id))) return new Response("OK");
+    } catch (_) {
+      console.error("D1 update registration failed");
+      return new Response("Temporarily unavailable", {status:503});
     }
 
     if (update.callback_query) {

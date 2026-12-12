@@ -1,0 +1,78 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+
+const source = fs.readFileSync(new URL('../worker.js', import.meta.url), 'utf8');
+const schema = fs.readFileSync(new URL('../migrations/0001_telegram_updates.sql', import.meta.url), 'utf8');
+const db = new DatabaseSync(':memory:');
+db.exec(schema);
+db.exec(schema);
+let mode = 'ok', calls = 0, writes = 0, sends = 0, metrics = 0, checks = 0;
+const binding = {prepare(query){return {bind(...args){return {async run(){
+  calls++;
+  if(mode === 'throw') throw Error('synthetic unavailable');
+  if(mode === 'bad') return {success:false,meta:{changes:0}};
+  const result = db.prepare(query).run(...args);
+  if(mode === 'ambiguous') throw Error('synthetic lost acknowledgment');
+  return {success:true,meta:{changes:Number(result.changes)}};
+}};}};}};
+const mockFetch = async url => {
+  if(url.endsWith('/getMe')) return {ok:true,json:async()=>({ok:true,result:{id:99,username:'Test_bot'}})};
+  if(url.endsWith('/sendMessage')) {sends++;return {ok:true,json:async()=>({ok:true,result:{message_id:sends}})};}
+  if(url.endsWith('/answerCallbackQuery')) return {ok:true,json:async()=>({ok:true,result:true})};
+  throw Error('Unexpected mocked fetch');
+};
+const worker = new Function('fetch','console',source.replace('export default {','const worker = {')+'\nreturn {worker,cleanupTelegramUpdates};')(mockFetch,{log(){},warn(){},error(){}});
+const env = {BOT_TOKEN:'test-token',GEMINI_API_KEY:'test-key',WEBHOOK_SECRET:'test-secret',ADMIN_USER_ID:'123',BAD_VESTI_DB:binding,CHAT_HISTORY:{async get(){return null;},async put(){writes++;}},VESTI_METRICS:{writeDataPoint(){metrics++;}}};
+const message = {chat:{id:123,type:'private'},from:{id:123,first_name:'Test'},message_id:1,text:'/chatid'};
+const req = (update, e=env, secret='test-secret') => worker.worker.fetch(new Request('https://example.invalid/',{method:'POST',headers:{'X-Telegram-Bot-Api-Secret-Token':secret},body:JSON.stringify(update)}),e);
+const count = () => db.prepare('SELECT count(*) AS n FROM telegram_updates').get().n;
+const check = (name,condition) => {assert.ok(condition,name);checks++;console.log('PASS '+name);};
+const snapshot = () => [count(),writes,sends,metrics];
+const burst = await Promise.all(Array.from({length:20},()=>req({update_id:100,message})));
+check('20 simultaneous deliveries all acknowledged',burst.every(r=>r.status===200));
+check('one SQL registration for 20 deliveries',count()===1);
+check('one Telegram send for 20 deliveries',sends===1);
+const saved = snapshot();
+check('later duplicate acknowledged',(await req({update_id:100,message})).status===200);
+check('later duplicate has no side effects',JSON.stringify(snapshot())===JSON.stringify(saved));
+check('out-of-order ID accepted',(await req({update_id:99,message})).status===200&&sends===2);
+check('next distinct ID accepted',(await req({update_id:101,message})).status===200&&sends===3);
+let before = calls;
+for(const bad of [undefined,null,0,-1,1.2,'102',Number.MAX_SAFE_INTEGER+1]){
+  check('invalid update ID '+String(bad),(await req({update_id:bad,message})).status===400);
+}
+check('null JSON rejected',(await req(null)).status===400);
+check('invalid IDs never access D1',calls===before);
+check('unauthorized update denied',(await req({update_id:102,message},env,'wrong')).status===403&&calls===before);
+const unchanged = snapshot();
+check('missing binding returns 503',(await req({update_id:102,message},{...env,BAD_VESTI_DB:undefined})).status===503);
+mode='throw';
+check('D1 failure returns 503',(await req({update_id:102,message})).status===503);
+mode='bad';
+check('invalid D1 result returns 503',(await req({update_id:102,message})).status===503);
+check('failed claims do not process update',JSON.stringify(snapshot())===JSON.stringify(unchanged));
+mode='ok';
+check('retry after uncommitted failure succeeds',(await req({update_id:102,message})).status===200&&sends===4);
+mode='ambiguous';
+check('lost SQL acknowledgment returns 503',(await req({update_id:103,message})).status===503&&sends===4);
+mode='ok';
+check('ambiguous commit retry does not risk duplicate processing',(await req({update_id:103,message})).status===200&&sends===4);
+const callback={id:'cb',from:{id:123},message:{chat:{id:123,type:'private'}},data:'admin:unknown'};
+before=calls;
+await Promise.all([req({update_id:104,callback_query:callback}),req({update_id:104,callback_query:callback})]);
+check('callback duplicates use same SQL gate',calls===before+2&&db.prepare('SELECT count(*) AS n FROM telegram_updates WHERE update_id=104').get().n===1);
+const now=Date.now(), cutoff=72*60*60*1000;
+const insert=db.prepare('INSERT INTO telegram_updates VALUES (?,?)');
+for(let i=1000;i<1501;i++)insert.run(i,now-cutoff-60000);
+insert.run(2000,now-cutoff+60000);
+await worker.cleanupTelegramUpdates(env);
+check('cleanup deletes at most 500 old records',db.prepare('SELECT count(*) AS n FROM telegram_updates WHERE update_id BETWEEN 1000 AND 1500').get().n===1);
+await worker.cleanupTelegramUpdates(env);
+check('next cleanup removes remaining expired record',db.prepare('SELECT count(*) AS n FROM telegram_updates WHERE update_id BETWEEN 1000 AND 1500').get().n===0);
+check('cleanup preserves recent record',db.prepare('SELECT count(*) AS n FROM telegram_updates WHERE update_id=2000').get().n===1);
+mode='throw';
+await worker.cleanupTelegramUpdates(env);
+check('cleanup failure does not throw',true);
+db.close();
+console.log(checks+'/'+checks+' SQLite-backed deduplication checks passed.');
