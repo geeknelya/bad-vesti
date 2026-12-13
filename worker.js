@@ -1450,6 +1450,33 @@ export default {
       const isPrivate =
         message.chat.type === "private";
 
+      // Public help is static; never send it to the AI or dialogue history.
+      const helpMatch = text.match(/^\/(?:help|помощь)(?:@(\w+))?(?:\s+[\s\S]*)?$/iu);
+      if (helpMatch) {
+        if (!helpMatch[1] || helpMatch[1].toLowerCase() === bot.username.toLowerCase()) {
+          await sendTelegram(env, chatId, [
+            "😈 BAD VESTI | МОИ КОМАНДЫ",
+            "",
+            "Здарова, семейка! Если вы до сих пор не знаете, что я умею, ловите инструкцию по эксплуатации моей гениальной личности.",
+            "",
+            "📰 /vesti — свежий выпуск новостей нашей семьи на основе переписки.",
+            "🌟 /zodiac 05.05 — зарегистрировать свой знак зодиака. Укажите свой день и месяц рождения.",
+            "🔮 /goroskop — получить персональный шуточный гороскоп на сегодня.",
+            "🎱 /predskazanie — узнать, какую херню приготовила вам судьба.",
+            "🆔 /chatid — узнать информацию о текущем чате.",
+            "📖 /help или /помощь — открыть этот список команд.",
+            "",
+            "💬 ХОЧЕШЬ ПОБОЛТАТЬ?",
+            "Просто напиши «Бэд» в начале сообщения, упомяни меня или ответь на моё сообщение.",
+            "",
+            "📺 Каждый вечер в 21:00 МСК — вечерний выпуск BAD VESTI в подключённых группах.",
+            "",
+            "💜 Ваш Бэд — официально неадекватный, но любимый член семьи BAD COMPANY."
+          ].join("\n"), message.message_id);
+        }
+        return new Response("OK");
+      }
+
       const commandMatch = text.match(
         /^\/(vesti|goroskop|predskazanie|zodiac|chatid|status|admin)(?:@(\w+))?(?:\s+([\s\S]*))?$/i
       );
