@@ -38,5 +38,13 @@ jobs:
         run: node tests/regression.mjs
       - name: Test D1 deduplication (local SQLite)
         run: node tests/deduplication.mjs
+      - name: Test group history (local SQLite)
+        run: node tests/group-history.mjs
+      - name: Test offline history snapshot and rollback
+        run: node tests/history-snapshot.mjs
+      - name: Test mocked Cloudflare history API
+        run: node tests/cloudflare-history-api.mjs
+      - name: Measure D1 row usage locally (Miniflare)
+        run: npm exec --yes --package=wrangler@4.173.1 -- node tests/d1-cost.mjs
       - name: Wrangler dry-run (no deployment)
         run: npx --yes wrangler@4.173.1 deploy --dry-run --outdir "$RUNNER_TEMP/bad-vesti-dry-run"

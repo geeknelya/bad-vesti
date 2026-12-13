@@ -114,7 +114,7 @@ async function getBotInfo(env) {
   if (!botInfoPromise) {
     botInfoPromise = (async () => {
       const response = await fetch(
-        `${TELEGRAM_API}/bot${env.BOT_TOKEN}/getMe`
+        `${TELEGRAM_API}/bot${env.BOT_TOKEN}/getMe`, {signal:AbortSignal.timeout(8000)}
       );
 
       const data = await response.json();
@@ -145,12 +145,22 @@ function recordMetric(env, type, duration = 0) {
   console.log("vesti_metric",JSON.stringify({type,duration:Math.max(0,Number(duration)||0)}));
 }
 
+// A matching explicit Bot API client rejection is a known failure.
+// Network failures, 5xx and inconsistent responses remain uncertain.
+function confirmedTelegramRejection(response, data) {
+  return [400,401,403,404,429].includes(response.status) &&
+    response.ok === false && data?.ok === false &&
+    data.error_code === response.status;
+}
+
 async function sendTelegram(env, chatId, text, replyTo) {
+  let rejected = false;
   try {
   const response = await fetch(
     `${TELEGRAM_API}/bot${env.BOT_TOKEN}/sendMessage`,
     {
       method: "POST",
+      signal: AbortSignal.timeout(10000),
       headers: {
         "Content-Type": "application/json"
       },
@@ -164,17 +174,17 @@ async function sendTelegram(env, chatId, text, replyTo) {
 
   const data = await response.json();
 
-  if (!response.ok || !data.ok) {
-    throw new Error(
-      `Telegram error: ${JSON.stringify(data)}`
-    );
+  if (!response.ok || data?.ok !== true) {
+    rejected = confirmedTelegramRejection(response, data);
+    throw new Error("Telegram HTTP " + response.status);
   }
 
     recordMetric(env,"telegram_sent");
     return data;
   } catch (error) {
+    if (!rejected) markOperationUncertain(env);
     recordMetric(env,"telegram_error");
-    throw error;
+    throw new Error(rejected ? "Telegram rejected sendMessage" : "Telegram sendMessage outcome uncertain");
   }
 }
 
@@ -193,6 +203,7 @@ async function sendTyping(env, chatId) {
       `${TELEGRAM_API}/bot${env.BOT_TOKEN}/sendChatAction`,
       {
         method: "POST",
+        signal: AbortSignal.timeout(8000),
         headers: {
           "Content-Type": "application/json"
         },
@@ -300,65 +311,159 @@ async function generateWithGemini(
   throw new Error(
     `All Gemini models failed: ${lastError}`
   );
-}async function saveChatMessage(env, message) {
+}
+
+const GROUP_HISTORY_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+// The new Worker must not accept updates until the owner has verified
+// the approved D1 snapshot (including an intentional empty start).
+async function groupHistoryReady(env) {
+  const row = await env.BAD_VESTI_DB.prepare(
+    "SELECT ready,snapshot_id,generation FROM group_history_control WHERE singleton = ?"
+  ).bind(1).first();
+  return row?.ready === 1 && typeof row.snapshot_id === "string" && /^[a-f0-9]{64}$/.test(row.snapshot_id) &&
+    Number.isSafeInteger(row.generation) && row.generation >= 0 ? row : null;
+}
+
+// A gate captured before a pause must never authorize writes in a later
+// generation. Administrative activation must advance generation.
+const HISTORY_WRITE_GATE = "EXISTS (SELECT 1 FROM group_history_control WHERE singleton=1 AND ready=1 AND generation=? AND snapshot_id=?)";
+function historyGateParams(gate) { return [gate.generation, gate.snapshot_id]; }
+async function requireHistoryGate(env, gate) {
+  const current = await groupHistoryReady(env);
+  if (!current || (gate && (gate.generation !== current.generation || gate.snapshot_id !== current.snapshot_id))) {
+    throw new Error("History writer paused or generation changed");
+  }
+  return current;
+}
+
+// Durable admission records cover the entire invocation, including effects
+// after the history transaction. Uncertain writes are never auto-cleared.
+const OPERATION_TRACKER = Symbol("operation tracker");
+function markOperationUncertain(env) {
+  if (env[OPERATION_TRACKER]) env[OPERATION_TRACKER].uncertain = true;
+}
+
+function logOperation(operation, phase) {
+  // Correlation only: no chat ID, update ID, content, tokens or API payloads.
+  console.log("history_operation", JSON.stringify({
+    operation_id:operation.id, generation:operation.gate.generation, kind:operation.kind, phase
+  }));
+}
+
+async function admitOperation(env, kind, gate) {
+  const operation = {id:crypto.randomUUID(), gate, kind, uncertain:false};
+  logOperation(operation,"admission_started");
   try {
-    const chatId = message.chat.id;
-    const key = `chat_messages:${chatId}`;
-    const history = await env.CHAT_HISTORY.get(key, "json");
-    const messages = Array.isArray(history) ? history : [];
-
-    const firstName = message.from?.first_name || "Участник";
-    const lastName = message.from?.last_name || "";
-    const username = message.from?.username
-      ? ` (@${message.from.username})`
-      : "";
-    const name = `${firstName} ${lastName}`.trim() + username;
-
-    const timestamp = (message.date || Date.now() / 1000) * 1000;
-    const date = new Date(timestamp).toLocaleString("ru-RU", {
-      timeZone: "Europe/Moscow"
-    });
-
-    messages.push({
-      name,
-      text: String(message.text || "").slice(0, 1500),
-      date,
-      timestamp
-    });
-
-    await env.CHAT_HISTORY.put(
-      key,
-      JSON.stringify(messages.slice(-200)),
-      { expirationTtl: 7 * 24 * 60 * 60 }
-    );
-
-    if (message.chat.type === "group" || message.chat.type === "supergroup") {
-      await env.CHAT_HISTORY.put(
-        `registered_group:${chatId}`,
-        JSON.stringify({
-          chatId,
-          title: message.chat.title || "Групповой чат"
-        })
-      );
-    }
+    const result = await env.BAD_VESTI_DB.prepare(
+      "INSERT INTO group_history_operations(operation_id,generation,kind,started_at) SELECT ?,?,?,? WHERE " + HISTORY_WRITE_GATE
+    ).bind(operation.id, gate.generation, kind, Date.now(), ...historyGateParams(gate)).run();
+    if (result?.success !== true || result.meta?.changes !== 1) throw new Error("Operation admission denied");
   } catch (error) {
-    console.error("Chat history save error:", error);
+    logOperation(operation,"admission_failed");
+    throw error;
+  }
+  logOperation(operation,"admitted");
+  // Binding methods must be called on the original KV namespace.
+  const kv = env.CHAT_HISTORY;
+  operation.env = {...env, [OPERATION_TRACKER]:operation};
+  if (kv) operation.env.CHAT_HISTORY = {
+    get: (...args) => kv.get(...args),
+    async put(...args) {
+      try { return await kv.put(...args); }
+      catch (error) { operation.uncertain = true; throw error; }
+    }
+  };
+  return operation;
+}
+
+async function finishOperation(env, operation) {
+  try {
+    const query = operation.uncertain
+      ? "UPDATE group_history_operations SET uncertain=1 WHERE operation_id=? AND generation=?"
+      : "DELETE FROM group_history_operations WHERE operation_id=? AND generation=?";
+    const result = await env.BAD_VESTI_DB.prepare(query).bind(operation.id, operation.gate.generation).run();
+    if (result?.success !== true || result.meta?.changes !== 1) throw new Error("Operation completion not confirmed");
+    logOperation(operation,operation.uncertain ? "finished_uncertain" : "finished");
+  } catch (_) {
+    // A stranded record blocks cutover. No TTL or automatic deletion.
+    logOperation(operation,"completion_unconfirmed");
   }
 }
 
-async function getChatHistory(env, chatId) {
-  try {
-    const history = await env.CHAT_HISTORY.get(
-      `chat_messages:${chatId}`,
-      "json"
-    );
+async function saveChatMessage(env, message, updateId, gate) {
+  gate = gate || await requireHistoryGate(env);
+  const gateParams = historyGateParams(gate);
+  const chatId = String(message.chat.id);
+  const db = env.BAD_VESTI_DB;
+  const firstName = message.from?.first_name || "Участник";
+  const lastName = message.from?.last_name || "";
+  const username = message.from?.username ? ` (@${message.from.username})` : "";
+  const name = `${firstName} ${lastName}`.trim() + username;
+  const timestamp = Math.trunc((message.date || Date.now() / 1000) * 1000);
+  const date = new Date(timestamp).toLocaleString("ru-RU", {timeZone:"Europe/Moscow"});
+  const now = Date.now();
+  // D1 batch is one transaction. Each mutation checks the update claim;
+  // the claim is inserted LAST so history and claim commit or roll back together.
+  const unclaimed = "NOT EXISTS (SELECT 1 FROM telegram_updates WHERE update_id = ?) AND " + HISTORY_WRITE_GATE;
+  const statements = [
+    db.prepare("DELETE FROM group_history WHERE chat_id = CASE WHEN " + unclaimed + " THEN (SELECT chat_id FROM group_history_state WHERE chat_id = ? AND expires_at <= ?) ELSE NULL END").bind(updateId, ...gateParams, chatId, now)
+  ];
+  statements.push(db.prepare(
+    "INSERT INTO group_history (chat_id,entry_key,name,text,date,timestamp) SELECT ?,?,?,?,?,? WHERE " + unclaimed + " ON CONFLICT(chat_id,entry_key) DO NOTHING"
+  ).bind(chatId, "message:" + message.message_id, name, String(message.text || "").slice(0,1500), date, timestamp, updateId, ...gateParams));
+  statements.push(db.prepare(
+    "INSERT INTO group_history_state (chat_id,expires_at) SELECT ?,? WHERE " + unclaimed + " ON CONFLICT(chat_id) DO UPDATE SET expires_at = MAX(expires_at, excluded.expires_at)"
+  ).bind(chatId, now + GROUP_HISTORY_TTL_MS, updateId, ...gateParams));
+  statements.push(db.prepare(
+    "DELETE FROM group_history WHERE chat_id = CASE WHEN " + unclaimed + " THEN ? ELSE NULL END AND id <= (SELECT id FROM group_history WHERE chat_id = CASE WHEN " + unclaimed + " THEN ? ELSE NULL END ORDER BY id DESC LIMIT 1 OFFSET 200)"
+  ).bind(updateId, ...gateParams, chatId, updateId, ...gateParams, chatId));
+  statements.push(db.prepare(
+    "INSERT INTO telegram_updates (update_id, received_at) SELECT ?,? WHERE " + HISTORY_WRITE_GATE + " ON CONFLICT(update_id) DO NOTHING"
+  ).bind(updateId, now, ...gateParams));
+  const results = await db.batch(statements);
+  const changes = results.at(-1)?.meta?.changes;
+  if (results.length !== statements.length || results.some(r => r.success !== true) || (changes !== 0 && changes !== 1)) throw new Error("D1 group history batch failed");
+  if (changes === 0) {
+    await requireHistoryGate(env, gate);
+    return false;
+  }
+  // Group registry is still KV; failure must not undo the committed claim.
+  if (message.chat.type === "group" || message.chat.type === "supergroup") {
+    try {
+      const key = `registered_group:${chatId}`;
+      const title = message.chat.title || "Групповой чат";
+      const existing = await env.CHAT_HISTORY.get(key, "json");
+      if (!existing || existing.title !== title) await env.CHAT_HISTORY.put(key, JSON.stringify({chatId:message.chat.id,title}));
+    } catch (_) { console.error("Group registration failed"); }
+  }
+  return true;
+}
 
-    return Array.isArray(history)
-      ? history.slice(-50)
-      : [];
-  } catch (error) {
-    console.error("Chat history read error:", error);
-    return [];
+async function getStoredGroupHistory(env, chatId, limit = 200) {
+  const result = await env.BAD_VESTI_DB.prepare(
+    "SELECT h.name,h.text,h.date,h.timestamp FROM group_history h JOIN group_history_state s ON s.chat_id=h.chat_id WHERE h.chat_id = ? AND s.expires_at > ? ORDER BY h.id DESC LIMIT ?"
+  ).bind(String(chatId),Date.now(),limit).all();
+  if (result.success !== true || !Array.isArray(result.results)) throw new Error("D1 group history read failed");
+  return result.results.reverse();
+}
+
+async function getChatHistory(env, chatId) {
+  return getStoredGroupHistory(env, chatId, 50);
+}
+
+async function cleanupGroupHistory(env, gate) {
+  try {
+    gate = gate || await requireHistoryGate(env);
+    const result = await env.BAD_VESTI_DB.prepare(
+      // Enumerate only groups with physical rows, via successive indexed
+      // seeks. Empty expiry markers remain available to the migration tools.
+      "DELETE FROM group_history WHERE id IN (WITH RECURSIVE occupied(chat_id) AS (SELECT min(chat_id) FROM group_history UNION ALL SELECT (SELECT min(chat_id) FROM group_history WHERE chat_id > occupied.chat_id) FROM occupied WHERE chat_id IS NOT NULL) SELECT h.id FROM occupied CROSS JOIN group_history_state s ON s.chat_id=occupied.chat_id CROSS JOIN group_history h ON h.chat_id=occupied.chat_id WHERE s.expires_at <= ? LIMIT 500) AND " + HISTORY_WRITE_GATE
+    ).bind(Date.now(), ...historyGateParams(gate)).run();
+    if (result?.success !== true) throw new Error("D1 history cleanup failed");
+    // Keep expiry state for rollback inventory; never read legacy KV history.
+  } catch (_) {
+    console.error("D1 group history cleanup failed");
   }
 }
 
@@ -419,96 +524,115 @@ function getMoscowDateFromTimestamp(timestamp) {
   return `${values.year}-${values.month}-${values.day}`;
 }
 
+// The transactional history state is the authoritative inventory of
+// active groups, even if a best-effort KV registry update failed.
+// Persistent KV registry writes are retained for old-version rollback.
 async function getRegisteredGroups(env) {
-  const groups = [];
-  let cursor;
-
-  do {
-    const result = await env.CHAT_HISTORY.list({
-      prefix: "registered_group:",
-      cursor,
-      limit: 100
-    });
-
-    for (const item of result.keys) {
-      const group = await env.CHAT_HISTORY.get(item.name, "json");
-      if (group?.chatId) groups.push(group);
-    }
-
-    cursor = result.list_complete ? undefined : result.cursor;
-  } while (cursor);
-
-  return groups;
+  const result = await env.BAD_VESTI_DB.prepare(
+    "SELECT chat_id FROM group_history_state INDEXED BY idx_group_history_expiry WHERE expires_at > ? ORDER BY chat_id"
+  ).bind(Date.now()).all();
+  if (result.success !== true || !Array.isArray(result.results)) throw new Error("D1 group inventory unavailable");
+  return result.results.map(row => ({chatId: Number(row.chat_id)}));
 }
 
-async function sendAutomaticVesti(env, group) {
-  const chatId = group.chatId;
-  const today = getMoscowDayKey();
-  const sentKey = `auto_vesti_sent:${chatId}:${today}`;
-
-  if (await env.CHAT_HISTORY.get(sentKey)) {
-    console.log("Automatic Vesti already sent:", chatId);
-    return;
-  }
-
-  const history = await env.CHAT_HISTORY.get(
-    `chat_messages:${chatId}`,
-    "json"
-  );
-
-  const allMessages = Array.isArray(history) ? history : [];
-
-  const todayMessages = allMessages.filter(item =>
-    item.timestamp &&
-    getMoscowDateFromTimestamp(item.timestamp) === today
-  );
-
-  if (todayMessages.length === 0) {
-    console.log("No messages today:", chatId);
-    return;
-  }
-
-  const prompt = buildVestiPrompt(
-    todayMessages,
-    "Это автоматический вечерний выпуск за сегодняшний день. Подведи самые интересные итоги переписки."
-  );
-
-  const answer = await generateWithGemini(env, prompt);
-
-  await sendTelegram(
-    env,
-    chatId,
-    `🌙 ВЕЧЕРНИЕ ВЕСТИ\n\n${answer}`
-  );
-
-  // Отмечаем отправку только после успешной отправки в Telegram.
-  await env.CHAT_HISTORY.put(sentKey, "sent", {
-    expirationTtl: 2 * 24 * 60 * 60
-  });
-
-  console.log("Automatic Vesti sent:", chatId);
+// Bound each invocation even on Workers Free. The existing health cron
+// continues the remaining groups during the same Moscow evening.
+const DAILY_GROUP_LIMIT = 10;
+const DAILY_CRON = "0 18 * * *";
+function dailyWindow(controller, now = Date.now()) {
+  // Synthetic direct calls may omit scheduledTime; real cron has a timestamp.
+  const scheduled = controller.scheduledTime;
+  const today = getMoscowDateFromTimestamp(now);
+  if (!Number.isSafeInteger(scheduled)) return controller.cron === DAILY_CRON ? today : null;
+  if (getMoscowDateFromTimestamp(scheduled) !== today) return null;
+  const hour = new Date(now).getUTCHours();
+  const scheduledHour = new Date(scheduled).getUTCHours();
+  return hour >= 18 && hour < 21 && scheduledHour >= 18 && scheduledHour < 21 ? today : null;
 }
 
-async function runDailyVesti(env) {
-  console.log("Starting daily Vesti");
-
-  const groups = await getRegisteredGroups(env);
-  console.log("Registered groups:", groups.length);
-
-  for (const group of groups) {
-    try {
-      await sendAutomaticVesti(env, group);
-    } catch (error) {
-      console.error(
-        "Automatic Vesti failed for group:",
-        group.chatId,
-        error
-      );
-    }
+async function getDailyCandidates(env, today) {
+  const start = Date.parse(today+"T00:00:00+03:00");
+  const end = start + 86400000;
+  const result = await env.BAD_VESTI_DB.prepare(
+    "SELECT chat_id FROM group_history_state INDEXED BY idx_group_history_expiry WHERE expires_at > ? AND NOT EXISTS (SELECT 1 FROM daily_vesti_attempts a WHERE a.day=? AND a.chat_id=group_history_state.chat_id) AND EXISTS (SELECT 1 FROM group_history h WHERE h.chat_id=group_history_state.chat_id AND h.timestamp>=? AND h.timestamp<?) ORDER BY expires_at,chat_id LIMIT ?"
+  ).bind(Date.now(),today,start,end,DAILY_GROUP_LIMIT).all();
+  if (result?.success !== true || !Array.isArray(result.results) || result.results.length > DAILY_GROUP_LIMIT) throw new Error("Daily Vesti inventory unavailable");
+  const ids=result.results.map(row=>row.chat_id);
+  if(ids.some(id=>typeof id!=="string"||!/^-[1-9]\d*$/.test(id)||!Number.isSafeInteger(Number(id)))||new Set(ids).size!==ids.length) throw new Error("Invalid daily inventory");
+  if(!ids.length)return [];
+  const history=await env.BAD_VESTI_DB.prepare(
+    "SELECT h.chat_id,h.name,h.text,h.date,h.timestamp FROM group_history h JOIN group_history_state s ON s.chat_id=h.chat_id WHERE h.chat_id IN ("+ids.map(()=>"?").join(",")+") AND s.expires_at>? AND h.timestamp>=? AND h.timestamp<? ORDER BY h.chat_id,h.id"
+  ).bind(...ids,Date.now(),start,end).all();
+  if(history?.success!==true||!Array.isArray(history.results)||history.results.length>ids.length*200)throw new Error("Daily Vesti history unavailable");
+  const byGroup=new Map(ids.map(id=>[id,[]]));
+  for(const row of history.results){
+    const list=byGroup.get(row.chat_id);
+    if(!list||list.length>=200)throw new Error("Invalid daily history result");
+    list.push({name:row.name,text:row.text,date:row.date,timestamp:row.timestamp});
   }
+  return ids.map(id=>({chatId:Number(id),history:byGroup.get(id)})).filter(g=>g.history.length);
+}
 
-  console.log("Daily Vesti finished");
-}function getMoscowDayKey() {
+async function claimDailyVesti(env, chatId, today, gate) {
+  const result=await env.BAD_VESTI_DB.prepare(
+    "INSERT INTO daily_vesti_attempts(day,chat_id,attempted_at,status) SELECT ?,?,?,'claimed' WHERE "+HISTORY_WRITE_GATE+" ON CONFLICT(day,chat_id) DO NOTHING"
+  ).bind(today,String(chatId),Date.now(),...historyGateParams(gate)).run();
+  if(result?.success!==true||![0,1].includes(result.meta?.changes))throw new Error("Daily Vesti claim failed");
+  return result.meta.changes===1;
+}
+
+async function finishDailyVesti(env, chatId, today, status) {
+  try {
+    const result=await env.BAD_VESTI_DB.prepare(
+      "UPDATE daily_vesti_attempts SET status=? WHERE day=? AND chat_id=? AND status='claimed'"
+    ).bind(status,today,String(chatId)).run();
+    if(result?.success!==true||result.meta?.changes!==1)throw new Error("Daily result not recorded");
+  } catch (_) {markOperationUncertain(env);console.error("Daily Vesti completion uncertain");}
+}
+
+async function sendAutomaticVesti(env, group, today, gate) {
+  const chatId=group.chatId;
+  // No cross-day sends. Never automatically retry a claimed attempt,
+  // even when an external send may have succeeded but its ack was lost.
+  if(getMoscowDayKey()!==today)return;
+  if(!(await claimDailyVesti(env,chatId,today,gate)))return;
+  let status="failed";
+  try {
+    const sentKey=`auto_vesti_sent:${chatId}:${today}`;
+    // Retain compatibility with markers written by the previous version.
+    if(await env.CHAT_HISTORY.get(sentKey)){status="skipped";return;}
+    const prompt=buildVestiPrompt(group.history,
+      "Это автоматический вечерний выпуск за сегодняшний день. Подведи самые интересные итоги переписки.");
+    const answer=await generateWithGemini(env,prompt);
+    if(getMoscowDayKey()!==today||!answer.trim())return;
+    await sendTelegram(env,chatId,`🌙 ВЕЧЕРНИЕ ВЕСТИ\n\n${answer}`);
+    status="sent";
+    await env.CHAT_HISTORY.put(sentKey,"sent",{expirationTtl:2*24*60*60});
+  } finally {await finishDailyVesti(env,chatId,today,status);}
+}
+
+async function runDailyVesti(env, today, gate) {
+  let groups;
+  try {groups=await getDailyCandidates(env,today);}
+  catch (_) {console.error("Daily Vesti group inventory unavailable");return;}
+  for(const group of groups){
+    try {await sendAutomaticVesti(env,group,today,gate);}
+    catch (_) {console.error("Automatic Vesti attempt failed");}
+  }
+  console.log("Daily Vesti batch finished",groups.length);
+}
+
+async function cleanupDailyAttempts(env,gate) {
+  try {
+    const cutoff=getMoscowDateFromTimestamp(Date.now()-7*86400000);
+    const result=await env.BAD_VESTI_DB.prepare(
+      "DELETE FROM daily_vesti_attempts WHERE rowid IN (SELECT rowid FROM daily_vesti_attempts WHERE day<? ORDER BY day LIMIT 500) AND "+HISTORY_WRITE_GATE
+    ).bind(cutoff,...historyGateParams(gate)).run();
+    if(result?.success!==true)throw new Error("Daily cleanup failed");
+  } catch (_) {console.error("Daily Vesti cleanup failed");}
+}
+
+function getMoscowDayKey() {
   const parts = new Intl.DateTimeFormat("en-CA", {
     timeZone: "Europe/Moscow",
     year: "numeric",
@@ -1075,13 +1199,22 @@ async function adminReport(env, chatId, fresh = false) {
 }
 
 async function diagnosticTelegram(env, method, body) {
-  const response = await fetch(TELEGRAM_API + "/bot" + env.BOT_TOKEN + "/" + method, {
-    method: "POST", headers: {"Content-Type":"application/json"},
-    body: JSON.stringify(body || {}), signal: AbortSignal.timeout(8000)
-  });
-  const result = await response.json();
-  if (!response.ok || !result.ok) throw Error("Telegram HTTP " + response.status);
-  return result.result;
+  let rejected = false;
+  try {
+    const response = await fetch(TELEGRAM_API + "/bot" + env.BOT_TOKEN + "/" + method, {
+      method: "POST", headers: {"Content-Type":"application/json"},
+      body: JSON.stringify(body || {}), signal: AbortSignal.timeout(8000)
+    });
+    const result = await response.json();
+    if (!response.ok || result?.ok !== true) {
+      rejected = confirmedTelegramRejection(response,result);
+      throw Error("Telegram HTTP " + response.status);
+    }
+    return result.result;
+  } catch (error) {
+    if (!rejected && method !== "getMe" && method !== "getWebhookInfo") markOperationUncertain(env);
+    throw Error(rejected ? "Telegram API rejected request" : "Telegram API request failed");
+  }
 }
 
 async function checkHealth(env, allowRepair = false) {
@@ -1167,22 +1300,25 @@ async function runHealth(env) {
 // Keep only update IDs and registration time (Unix milliseconds).
 const UPDATE_RETENTION_MS = 72 * 60 * 60 * 1000;
 
-async function claimTelegramUpdate(env, updateId) {
+async function claimTelegramUpdate(env, updateId, gate) {
+  gate = gate || await requireHistoryGate(env);
   const result = await env.BAD_VESTI_DB.prepare(
-    "INSERT INTO telegram_updates (update_id, received_at) VALUES (?, ?) ON CONFLICT(update_id) DO NOTHING"
-  ).bind(updateId, Date.now()).run();
+    "INSERT INTO telegram_updates (update_id, received_at) SELECT ?,? WHERE " + HISTORY_WRITE_GATE + " ON CONFLICT(update_id) DO NOTHING"
+  ).bind(updateId, Date.now(), ...historyGateParams(gate)).run();
   const changes = result?.meta?.changes;
   if (result?.success !== true || (changes !== 0 && changes !== 1)) {
     throw new Error("Unexpected D1 registration result");
   }
+  if (changes === 0) await requireHistoryGate(env, gate);
   return changes === 1;
 }
 
-async function cleanupTelegramUpdates(env) {
+async function cleanupTelegramUpdates(env, gate) {
   try {
+    gate = gate || await requireHistoryGate(env);
     const result = await env.BAD_VESTI_DB.prepare(
-      "DELETE FROM telegram_updates WHERE update_id IN (SELECT update_id FROM telegram_updates WHERE received_at < ? ORDER BY received_at LIMIT 500)"
-    ).bind(Date.now() - UPDATE_RETENTION_MS).run();
+      "DELETE FROM telegram_updates WHERE update_id IN (SELECT update_id FROM telegram_updates WHERE received_at < ? ORDER BY received_at LIMIT 500) AND " + HISTORY_WRITE_GATE
+    ).bind(Date.now() - UPDATE_RETENTION_MS, ...historyGateParams(gate)).run();
     if (result?.success !== true) throw new Error("Unexpected D1 cleanup result");
   } catch (_) {
     console.error("D1 update cleanup failed");
@@ -1192,9 +1328,28 @@ async function cleanupTelegramUpdates(env) {
 export default {
   async scheduled(controller, env, ctx) {
     console.log("Cron triggered:", controller.cron);
-    if (controller.cron === HEALTH_CRON) ctx.waitUntil(Promise.all([runHealth(env), cleanupTelegramUpdates(env)]));
-    else if (controller.cron === "0 18 * * *") ctx.waitUntil(runDailyVesti(env));
-    else console.warn("Unknown cron; ignored", controller.cron);
+    if (controller.cron !== HEALTH_CRON && controller.cron !== "0 18 * * *") {
+      console.warn("Unknown cron; ignored", controller.cron); return;
+    }
+    let operation;
+    try {
+      const gate = await requireHistoryGate(env);
+      operation = await admitOperation(env, "cron", gate);
+    } catch (_) { console.warn("History admission closed; cron skipped"); return; }
+    env = operation.env;
+    ctx.waitUntil((async () => {
+      try {
+        const today=dailyWindow(controller);
+        const jobs = controller.cron === HEALTH_CRON
+          ? [runHealth(env), cleanupTelegramUpdates(env, operation.gate), cleanupGroupHistory(env, operation.gate), cleanupDailyAttempts(env,operation.gate)]
+          : [];
+        if(today)jobs.push(runDailyVesti(env,today,operation.gate));
+        // Wait for ALL branches even when one rejects.
+        const outcomes = await Promise.allSettled(jobs);
+        if (outcomes.some(item => item.status === "rejected")) markOperationUncertain(env);
+      } catch (_) { markOperationUncertain(env); }
+      finally { await finishOperation(env, operation); }
+    })());
   },
 
   async fetch(request, env) {
@@ -1233,10 +1388,27 @@ export default {
       return new Response("Invalid update_id", {status:400});
     }
 
+    let operation;
+    try {
+      const gate = await requireHistoryGate(env);
+      operation = await admitOperation(env, "webhook", gate);
+    } catch (_) {
+      console.error("Webhook admission unavailable");
+      return new Response("Temporarily unavailable", {status:503});
+    }
+    env = operation.env;
+    try {
     // Claim before metrics, KV, callbacks or external API calls.
     // Once claimed, never automatically release it: an external send may have succeeded.
     try {
-      if (!(await claimTelegramUpdate(env, update.update_id))) return new Response("OK");
+      const gate = operation.gate;
+      const m = update.message;
+      const storeGroup = !update.callback_query && m?.chat && m.chat.type !== "private" &&
+        typeof m.text === "string" && m.text && !m.from?.is_bot && !m.text.trim().startsWith("/");
+      const claimed = storeGroup
+        ? await saveChatMessage(env, m, update.update_id, gate)
+        : await claimTelegramUpdate(env, update.update_id, gate);
+      if (!claimed) return new Response("OK");
     } catch (_) {
       console.error("D1 update registration failed");
       return new Response("Temporarily unavailable", {status:503});
@@ -1322,16 +1494,7 @@ export default {
       const isReply =
         message.reply_to_message?.from?.id === bot.id;
 
-      // Сохраняем обычные сообщения группы для /vesti.
-      // Команды и сообщения ботов в историю не попадают.
-
-      if (
-        !isPrivate &&
-        !command &&
-        !text.startsWith("/")
-      ) {
-        await saveChatMessage(env, message);
-      }
+      // Group history was committed atomically with the update claim above.
 
       const isNameCall = NAME_CALL.test(text);
 
@@ -1389,10 +1552,14 @@ export default {
       let dialogue;
 
       if (isVestiCommand) {
-        const chatHistory = await getChatHistory(
-          env,
-          chatId
-        );
+        let chatHistory;
+        try {
+          chatHistory = await getChatHistory(env, chatId);
+        } catch (_) {
+          console.error("Manual Vesti history unavailable");
+          await sendTelegram(env, chatId, "История переписки временно недоступна. Попробуй чуть позже.", message.message_id);
+          return new Response("OK");
+        }
 
         prompt = buildVestiPrompt(
           chatHistory,
@@ -1439,5 +1606,9 @@ export default {
     }
 
     return new Response("OK");
+    } catch (error) {
+      markOperationUncertain(env);
+      throw error;
+    } finally { await finishOperation(env, operation); }
   }
 };
