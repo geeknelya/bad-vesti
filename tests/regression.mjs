@@ -397,4 +397,37 @@ for(const command of ['/chatid','/admin']){
   }finally{j.database.close();}
  }
 }
+// Public help: static response, routing, isolation, replay and delivery errors.
+{
+ const beforeHistory=groupSnapshot(), beforeKV=JSON.stringify([...records]);
+ const beforeAI=countCalls(':generateContent'), beforeTyping=countCalls('/sendChatAction');
+ let helpText;
+ for(const [command,type] of [['/help','group'],['/помощь','group'],['/HELP@Test_bot','supergroup'],['/ПОМОЩЬ@TEST_BOT','private'],['/help','private'],['/помощь','private']]){
+  const oldSent=sent.length, target=type==='private'?77:-5497814989;
+  const response=await msg(command,{id:target,type,user:77});
+  const delivery=sent.at(-1);
+  check('help response and routing: '+command+' '+type,response.status===200&&sent.length===oldSent+1&&delivery.chat_id===target&&delivery.reply_to_message_id===idCounter);
+  helpText??=delivery.text;
+  check('same static help text: '+command+' '+type,delivery.text===helpText);
+ }
+ check('help lists public commands and aliases',['/vesti','/zodiac','/goroskop','/predskazanie','/chatid','/help','/помощь'].every(c=>helpText.includes(c))&&!/\/(?:admin|status)\b/i.test(helpText));
+ for(const type of ['group','private']){
+  const oldSent=sent.length;
+  await msg('/help@Other_bot',{id:type==='private'?77:-5497814989,type,user:77});
+  await msg('/помощь@Other_bot',{id:type==='private'?77:-5497814989,type,user:77});
+  check('foreign help command ignored: '+type,sent.length===oldSent);
+ }
+ const fixedHelp={update_id:980001,message:{chat:{id:-5497814989,type:'group'},from:{id:77,first_name:'Test'},message_id:980001,text:'/help'}};
+ const oldSent=sent.length;
+ check('help duplicate sends once',(await req(fixedHelp)).status===200&&(await req(fixedHelp)).status===200&&sent.length===oldSent+1);
+ check('help never calls AI or typing',countCalls(':generateContent')===beforeAI&&countCalls('/sendChatAction')===beforeTyping);
+ check('help does not modify group history or KV',groupSnapshot()===beforeHistory&&JSON.stringify([...records])===beforeKV);
+}
+for(const [mode,uncertain] of [['http-403',false],['timeout',true]]){
+ const j=journalFixture();
+ try{
+  j.fault(mode);
+  check('help delivery preserves journal semantics: '+mode,(await j.req(1,'/help')).status===200&&j.claims()===1&&j.counts().sends===1&&j.pending().length===Number(uncertain)&&(!uncertain||j.pending()[0].uncertain===1));
+ }finally{j.database.close();}
+}
 console.log(`\n${passed}/${passed} local mock checks passed. Expected synthetic error logs: ${errors.length}. No network calls. No production changes.`);
