@@ -56,6 +56,12 @@ await api.worker.scheduled({cron:'0 18 * * *'},env,{waitUntil(){scheduled++;}});
 check('disabled cutover suppresses evening cron',scheduled===0);
 await api.worker.scheduled({cron:'*/15 * * * *'},env,{waitUntil(){scheduled++;}});
 check('disabled cutover suppresses health cron',scheduled===0);
+await api.worker.scheduled({cron:'*/15 * * * *'},
+  {...env,ADMIN_USER_ID:'123',HEALTH_ALERT_CHAT_ID:'123'},
+  {waitUntil(){scheduled++;}});
+check('planned pause suppresses configured owner alerts',
+  scheduled===0&&network===0&&kvCalls===0);
+
 sql.prepare('UPDATE group_history_control SET ready=1,snapshot_id=?').run('bad');
 check('invalid snapshot hash rejects webhook',(await api.worker.fetch(request(),env)).status===503);
 sql.prepare('UPDATE group_history_control SET snapshot_id=?').run(effective.snapshotId);

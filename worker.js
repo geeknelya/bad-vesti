@@ -1451,14 +1451,28 @@ export default {
     if (controller.cron !== HEALTH_CRON && controller.cron !== "0 18 * * *") {
       console.warn("Unknown cron; ignored", controller.cron); return;
     }
-    let operation;
+    let operation, gate;
     try {
-      const gate = await requireHistoryGate(env);
+      gate = await groupHistoryReady(env);
+      if (!gate) {
+        console.warn("History admission closed; cron skipped");
+        return;
+      }
       operation = await admitOperation(env, "cron", gate);
     } catch (_) {
-      console.warn("History admission closed; cron skipped");
-      if (controller.cron === HEALTH_CRON)
-        ctx.waitUntil(reportAdmissionHealth(env,false));
+      console.warn("History admission unavailable; cron skipped");
+      if (controller.cron !== HEALTH_CRON ||
+          !healthAlertOwner(env) || !env.CHAT_HISTORY) return;
+
+      if (gate) {
+        try {
+          const current = await groupHistoryReady(env);
+          if (!current || current.generation !== gate.generation ||
+              current.snapshot_id !== gate.snapshot_id) return;
+        } catch (_) {}
+      }
+
+      ctx.waitUntil(reportAdmissionHealth(env,false));
       return;
     }
     env = operation.env;
