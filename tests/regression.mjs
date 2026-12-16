@@ -36,7 +36,7 @@ const math=Object.create(Math); math.random=()=>random;
 const mockConsole={log(...a){events.push(a);},warn(...a){events.push(a);},error(...a){errors.push(a.map(String).join(' '));}};
 class MockResponse {constructor(body,opts={}){this.body=body;this.status=opts.status||200;}}
 // Exact production file is not edited; only the entry declaration is replaced in the test runtime.
-const compiled=new Function('fetch','console','AbortSignal','Response','Math',source.replace('export default {','const worker = {')+'\nreturn {worker,checkHealth,runHealth,generateWithGemini,sendTelegram,statisticsText,getStatistics,getMoscowDayKey,cleanPrediction};');
+const compiled=new Function('fetch','console','AbortSignal','Response','Math',source.replace('export default {','const worker = {')+'\nreturn {worker,checkHealth,runHealth,generateWithGemini,sendTelegram,statisticsText,getStatistics,getMoscowDayKey,cleanPrediction,readD1Health,d1HealthText};');
 const mod=compiled(fakeFetch,mockConsole,{timeout(){}},MockResponse,math);
 const env={BOT_TOKEN:'test-token',GEMINI_API_KEY:'test-key',WEBHOOK_SECRET:'test-secret',BAD_VESTI_DB:D1,CHAT_HISTORY:KV,AUTO_CHAT_IDS:'-5497814989',ADMIN_USER_ID:'123',CF_ACCOUNT_ID:'0123456789abcdef0123456789abcdef',ANALYTICS_READ_TOKEN:'test-read',VESTI_METRICS:{writeDataPoint(x){metrics.push(x);}}};
 let idCounter=0,updateCounter=0,passed=0;
@@ -92,6 +92,67 @@ await msg('/admin',{id:123,user:123,type:'private'});check('authorized admin men
 await msg('/admin',{id:456,user:456,type:'private'});await msg('/admin',{user:123});await cb(456,'admin:stats');await cb(123,'admin:stats',-99,'group');check('non-owner and group admin access denied',sent.length===before+1);
 await msg('/status',{id:123,user:123,type:'private'});check('standalone status hidden even for owner',sent.length===before+1);
 await cb(123,'admin:status');check('authorized diagnostics callback',sent.at(-1).text.includes('диагностика')&&sent.at(-1).text.includes('KV: ok'));
+// Owner-only D1 diagnostics use synthetic data and never generate AI.
+check('owner report includes D1 snapshot',sent.at(-1).text.includes('D1: чтение OK')&&sent.at(-1).text.includes('BAD COMPANY — память: 0/200'));
+const diagBefore=countCalls(':generateContent');
+const emptyDiag=await mod.readD1Health(env);
+check('empty family history is explicit',emptyDiag.status==='read_ok'&&emptyDiag.count===0&&emptyDiag.latest===null&&emptyDiag.daily==='no_attempt');
+check('missing D1 is not healthy',(await mod.readD1Health({...env,BAD_VESTI_DB:undefined})).status==='error');
+check('diagnostic failure text is explicit',mod.d1HealthText({status:'error'}).includes('недоступны'));
+check('initiative opt-in is exact',(await mod.readD1Health({...env,AUTO_CHAT_IDS:'-1002290448910'})).initiative===true&&emptyDiag.initiative===false);
+check('diagnostics do not generate AI',countCalls(':generateContent')===diagBefore);
+check('current admin operation excluded',sent.at(-1).text.includes('0 без отметки неопределённости / 0 неопределённых'));
+let deniedBefore=sent.length;
+await cb(456,'admin:status');await cb(123,'admin:refresh',-99,'group');
+check('D1 report unavailable to non-owner and group callbacks',sent.length===deniedBefore);
+// Isolated fixture: synthetic records never affect the main suite or production.
+const {sql:diagSql,db:diagDb}=makeLocalD1();
+const family='-1002290448910', other='-9876543210', fixtureNow=Date.now();
+const diagnosticEnv={...env,BAD_VESTI_DB:diagDb,AUTO_CHAT_IDS:' -123 , '+family+' '};
+diagSql.prepare('INSERT INTO group_history_control(singleton,snapshot_id,ready) VALUES(1,?,1)').run('b'.repeat(64));
+const putState=diagSql.prepare('INSERT INTO group_history_state(chat_id,expires_at) VALUES(?,?)');
+putState.run(family,fixtureNow+86400000);putState.run(other,fixtureNow+86400000);
+const putMessage=diagSql.prepare('INSERT INTO group_history(chat_id,entry_key,name,text,date,timestamp) VALUES(?,?,?,?,?,?)');
+putMessage.run(family,'first','synthetic-name','synthetic-private-text','test',fixtureNow-2000);
+putMessage.run(family,'second','synthetic-name','synthetic-private-text','test',fixtureNow-1000);
+putMessage.run(other,'third','synthetic-name','other-private-text','test',fixtureNow);
+const putOperation=diagSql.prepare("INSERT INTO group_history_operations(operation_id,generation,kind,started_at,uncertain) VALUES(?,0,'webhook',?,?)");
+putOperation.run('synthetic-operation-a',fixtureNow-5000,0);
+putOperation.run('synthetic-operation-b',fixtureNow-5000,1);
+const day=mod.getMoscowDayKey();
+const putDaily=diagSql.prepare('INSERT INTO daily_vesti_attempts(day,chat_id,attempted_at,status) VALUES(?,?,?,?)');
+putDaily.run(day,other,fixtureNow,'sent');
+putDaily.run('2000-01-01',family,fixtureNow,'sent');
+const diagDump=()=>JSON.stringify(['group_history_control','group_history_state','group_history','group_history_operations','daily_vesti_attempts','telegram_updates'].map(table=>diagSql.prepare('SELECT * FROM '+table).all()));
+const fixtureBefore=diagDump();
+const diagCallsBefore=calls.length;
+const populated=await mod.readD1Health(diagnosticEnv);
+check('family count and latest timestamp exclude other groups',populated.count===2&&populated.latest===fixtureNow-1000);
+check('journal records and uncertainty counted',populated.active===1&&populated.uncertain===1&&populated.gate==='ready');
+check('daily attempt isolated by group and Moscow day',populated.daily==='no_attempt'&&populated.day===day);
+check('diagnostic exact opt-in allows trimmed ID but rejects substring',populated.initiative===true&&(await mod.readD1Health({...diagnosticEnv,AUTO_CHAT_IDS:family+'0'})).initiative===false);
+const populatedText=mod.d1HealthText(populated);
+check('diagnostics do not disclose chat ID, messages, names or operation identifiers',![family,other,'synthetic-name','private-text','synthetic-operation'].some(x=>JSON.stringify(populated).includes(x)||populatedText.includes(x)));
+check('diagnostic snapshot does not write D1 or call external APIs',diagDump()===fixtureBefore&&calls.length===diagCallsBefore);
+const dailyLabels={claimed:'итог ещё не подтверждён',sent:'подтверждена API Telegram',failed:'неподтверждённая отправка',skipped:'прежний маркер'};
+for(const [status,label] of Object.entries(dailyLabels)){
+  diagSql.prepare('DELETE FROM daily_vesti_attempts WHERE day=? AND chat_id=?').run(day,family);
+  putDaily.run(day,family,fixtureNow,status);
+  const result=await mod.readD1Health(diagnosticEnv);
+  check('daily diagnostic reflects '+status,result.daily===status&&mod.d1HealthText(result).includes(label));
+}
+diagSql.prepare('UPDATE group_history_state SET expires_at=? WHERE chat_id=?').run(fixtureNow-1000,family);
+const expired=await mod.readD1Health(diagnosticEnv);
+check('expired family history excluded without deletion',expired.count===0&&expired.latest===null&&diagSql.prepare('SELECT COUNT(*) AS n FROM group_history WHERE chat_id=?').get(family).n===2);
+diagSql.exec('UPDATE group_history_control SET ready=0');
+const paused=await mod.readD1Health(diagnosticEnv);
+check('closed gate not reported as open',paused.status==='read_ok'&&paused.gate==='not_ready'&&mod.d1HealthText(paused).includes('закрыт'));
+for(const target of ['group_history_control','group_history_operations','JOIN group_history_state','daily_vesti_attempts']){
+  const brokenDb={prepare(query){if(query.includes(target))throw Error('synthetic diagnostic read failure');return diagDb.prepare(query);}};
+  const result=await mod.readD1Health({...diagnosticEnv,BAD_VESTI_DB:brokenDb});
+  check('diagnostic safely reports read failure: '+target,result.status==='error'&&mod.d1HealthText(result).includes('недоступны'));
+}
+diagSql.close();
 await cb(123,'admin:stats');check('analytics weighted aggregation',sent.at(-1).text.includes('80.0%')&&sent.at(-1).text.includes('1.50 сек.'));
 let queries=countCalls('/analytics_engine/sql');await cb(123,'admin:stats');check('stats cache avoids immediate SQL request',countCalls('/analytics_engine/sql')===queries);
 check('missing analytics settings handled',await mod.getStatistics({})===null);
