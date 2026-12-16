@@ -1184,6 +1184,42 @@ async function adminStatistics(env, chatId) {
   await adminMessage(env,chatId,text);
 }
 
+// Owner-only diagnostic snapshot; no message content or identifiers are returned.
+async function readD1Health(env) {
+  const now = Date.now(), chatId = "-1002290448910", day = getMoscowDayKey();
+  const result = {status:"error",gate:"unknown"};
+  try {
+    const gate = await groupHistoryReady(env);
+    result.gate = gate ? "ready" : "not_ready";
+    const own = env[OPERATION_TRACKER]?.id || "";
+    const ops = await env.BAD_VESTI_DB.prepare(
+      "SELECT COUNT(CASE WHEN uncertain=0 THEN 1 END) AS active, COUNT(CASE WHEN uncertain=1 THEN 1 END) AS uncertain FROM group_history_operations WHERE operation_id<>?"
+    ).bind(own).first();
+    const history = await env.BAD_VESTI_DB.prepare(
+      "SELECT COUNT(*) AS n, MAX(h.timestamp) AS latest FROM group_history h JOIN group_history_state s ON s.chat_id=h.chat_id WHERE h.chat_id=? AND s.expires_at>?"
+    ).bind(chatId,now).first();
+    const daily = await env.BAD_VESTI_DB.prepare(
+      "SELECT status FROM daily_vesti_attempts WHERE day=? AND chat_id=?"
+    ).bind(day,chatId).first();
+    if (![ops?.active,ops?.uncertain,history?.n].every(n=>Number.isSafeInteger(n)&&n>=0) ||
+        history.n>200 || (history.n>0&&!Number.isSafeInteger(history.latest)) ||
+        (daily&&!["claimed","sent","failed","skipped"].includes(daily.status))) throw Error("Invalid diagnostic data");
+    return {status:"read_ok",gate:result.gate,active:ops.active,uncertain:ops.uncertain,
+      count:history.n,latest:history.latest,day,daily:daily?.status||"no_attempt",
+      initiative:String(env.AUTO_CHAT_IDS||"").split(",").map(x=>x.trim()).includes(chatId)};
+  } catch (_) {return result;}
+}
+
+function d1HealthText(d) {
+  if (!d || d.status!=="read_ok") return "⚠️ D1: данные диагностики недоступны";
+  return ["D1: чтение OK; шлюз: "+d.gate,
+    "Операции (без текущей проверки): "+d.active+" активных / "+d.uncertain+" неопределённых",
+    "BAD COMPANY — память: "+d.count+"/200",
+    "Последнее сообщение: "+(d.latest===null?"нет данных":new Date(d.latest).toLocaleString("ru-RU",{timeZone:"Europe/Moscow"})+" МСК"),
+    "Вечерние вести ("+d.day+"): "+d.daily,
+    "Инициатива (настройка): "+(d.initiative?"включена":"выключена")].join("\n");
+}
+
 async function adminReport(env, chatId, fresh = false) {
   let report = null;
   try {report = await env.CHAT_HISTORY.get(HEALTH_KEY,"json");} catch (_) {}
@@ -1195,7 +1231,7 @@ async function adminReport(env, chatId, fresh = false) {
       report.kv="ok";
     } catch (_) {report.kv="error";}
   }
-  await adminMessage(env,chatId,healthText(report));
+  await adminMessage(env,chatId,healthText(report)+"\n\n"+d1HealthText(await readD1Health(env)));
 }
 
 async function diagnosticTelegram(env, method, body) {
@@ -1263,7 +1299,7 @@ async function checkHealth(env, allowRepair = false) {
 
 function healthText(r) {
   const icon = v => v === "ok" || v === "read_ok" ? "✅" : v === "unknown" ? "⚪" : "⚠️";
-  return ["🛡️ BAD VESTI 2.2 — диагностика",
+  return ["🛡️ BAD VESTI 2.2.2 — диагностика",
     "✅ Worker отвечает",
     icon(r.telegram)+" Telegram API: "+r.telegram,
     icon(r.webhook)+" Webhook: "+r.webhook,
