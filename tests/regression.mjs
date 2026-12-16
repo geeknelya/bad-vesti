@@ -36,7 +36,7 @@ const math=Object.create(Math); math.random=()=>random;
 const mockConsole={log(...a){events.push(a);},warn(...a){events.push(a);},error(...a){errors.push(a.map(String).join(' '));}};
 class MockResponse {constructor(body,opts={}){this.body=body;this.status=opts.status||200;}}
 // Exact production file is not edited; only the entry declaration is replaced in the test runtime.
-const compiled=new Function('fetch','console','AbortSignal','Response','Math',source.replace('export default {','const worker = {')+'\nreturn {worker,checkHealth,runHealth,generateWithGemini,sendTelegram,statisticsText,getStatistics,getMoscowDayKey,cleanPrediction,readD1Health,d1HealthText};');
+const compiled=new Function('fetch','console','AbortSignal','Response','Math',source.replace('export default {','const worker = {')+'\nreturn {worker,checkHealth,runHealth,generateWithGemini,sendTelegram,statisticsText,getStatistics,getMoscowDayKey,cleanPrediction,readD1Health,d1HealthText,reportDailyVestiHealth};');
 const mod=compiled(fakeFetch,mockConsole,{timeout(){}},MockResponse,math);
 const env={BOT_TOKEN:'test-token',GEMINI_API_KEY:'test-key',WEBHOOK_SECRET:'test-secret',BAD_VESTI_DB:D1,CHAT_HISTORY:KV,AUTO_CHAT_IDS:'-5497814989',ADMIN_USER_ID:'123',CF_ACCOUNT_ID:'0123456789abcdef0123456789abcdef',ANALYTICS_READ_TOKEN:'test-read',VESTI_METRICS:{writeDataPoint(x){metrics.push(x);}}};
 let idCounter=0,updateCounter=0,passed=0;
@@ -165,6 +165,90 @@ check('repair preserves pending updates',JSON.parse(calls.filter(x=>x.url.endsWi
 env.HEALTH_ALERT_CHAT_ID='123';metadataError=true;await mod.runHealth(env);check('health change sends mock alert',sent.at(-1).text.includes('Изменение состояния систем'));
 before=sent.length;await mod.runHealth(env);check('unchanged unhealthy state does not repeat alert in mock',sent.length===before);
 metadataError=false;await mod.runHealth(env);check('health recovery sends mock alert',sent.at(-1).text.includes('Системы восстановлены'));
+
+// Independent owner-only admission alerts.
+{
+  const originalDb = env.BAD_VESTI_DB;
+  const originalKV = env.CHAT_HISTORY;
+  const brokenDb = {
+    prepare() { throw Error("synthetic D1 outage"); }
+  };
+
+  env.BAD_VESTI_DB = brokenDb;
+
+  let alertBefore = sent.length;
+  env.HEALTH_ALERT_CHAT_ID = '456';
+  await cron('*/15 * * * *');
+  check('unapproved alert destination blocked',
+    sent.length === alertBefore);
+
+  env.HEALTH_ALERT_CHAT_ID = '123';
+  env.CHAT_HISTORY = {
+    async get() { throw Error("synthetic KV outage"); }
+  };
+  await cron('*/15 * * * *');
+  check('unavailable KV prevents uncontrolled alerts',
+    sent.length === alertBefore);
+  env.CHAT_HISTORY = originalKV;
+
+  const aiBefore = countCalls(':generateContent');
+  await cron('*/15 * * * *');
+  check('D1 failure alerts owner independently',
+    sent.length === alertBefore + 1 &&
+    String(sent.at(-1).chat_id) === '123' &&
+    sent.at(-1).text.includes('D1: допуск не подтверждён'));
+
+  await cron('*/15 * * * *');
+  await cron('0 18 * * *');
+  check('D1 incident does not repeat alerts',
+    sent.length === alertBefore + 1);
+  check('D1 outage alert never generates AI',
+    countCalls(':generateContent') === aiBefore);
+
+  env.BAD_VESTI_DB = originalDb;
+  await cron('*/15 * * * *');
+  check('D1 recovery notifies owner',
+    sent.slice(alertBefore).some(x =>
+      x.text.includes('D1: допуск восстановлен')));
+}
+
+
+{
+  const {sql:db,db:binding}=makeLocalD1();
+  const day="2026-12-16", family="-1002290448910";
+  const now=Date.parse(day+"T21:45:00+03:00");
+  const storage=new Map();
+  const e={...env,BAD_VESTI_DB:binding,CHAT_HISTORY:{
+    async get(k){return storage.get(k)??null;},
+    async put(k,v){storage.set(k,v);}
+  }};
+
+  let n=sent.length;
+  await mod.reportDailyVestiHealth(e,day,now);
+  check("no daily alert without messages",sent.length===n);
+
+  db.prepare("INSERT INTO group_history_state(chat_id,expires_at) VALUES(?,?)").run(family,now+86400000);
+  db.prepare("INSERT INTO group_history(chat_id,entry_key,name,text,date,timestamp) VALUES(?,?,?,?,?,?)").run(family,"test","test","test",day,now-3600000);
+
+  await mod.reportDailyVestiHealth(e,day,now-3600000);
+  check("no alert before 21:30",sent.length===n);
+
+  await mod.reportDailyVestiHealth(e,day,now);
+  await mod.reportDailyVestiHealth(e,day,now);
+  check("missing evening attempt alerts once",sent.length===n+1);
+
+  for(const status of ["sent","skipped","failed","claimed"]){
+    storage.clear();
+    db.prepare("DELETE FROM daily_vesti_attempts").run();
+    db.prepare("INSERT INTO daily_vesti_attempts(day,chat_id,attempted_at,status) VALUES(?,?,?,?)").run(day,family,now,status);
+    n=sent.length;
+    await mod.reportDailyVestiHealth(e,day,now);
+    check("daily alert status "+status,
+      sent.length===n+(["failed","claimed"].includes(status)?1:0));
+  }
+  db.close();
+}
+
 aiError=true;await msg('Бэд, привет');check('Gemini error metric and friendly fallback',metrics.some(x=>x.blobs[0]==='gemini_error')&&sent.at(-1).text.includes('недоступны'));
 aiError=false;sendError=true;try{await mod.sendTelegram(env,123,'synthetic');assert.fail('expected error');}catch(e){if(e.code==='ERR_ASSERTION')throw e;}sendError=false;check('Telegram failure metric',metrics.some(x=>x.blobs[0]==='telegram_error'));
 check('metric schema carries no user ID/text',metrics.every(x=>x.blobs.length===1&&x.indexes.length===1&&x.indexes[0]==='bad-vesti'&&x.doubles.length===1));

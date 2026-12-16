@@ -1309,7 +1309,7 @@ async function checkHealth(env, allowRepair = false) {
 
 function healthText(r) {
   const icon = v => v === "ok" || v === "read_ok" ? "✅" : v === "unknown" ? "⚪" : "⚠️";
-  return ["🛡️ BAD VESTI 2.2.2 — диагностика",
+  return ["🛡️ BAD VESTI 2.2.3 — диагностика",
     "✅ Worker отвечает",
     icon(r.telegram)+" Telegram API: "+r.telegram,
     icon(r.webhook)+" Webhook: "+r.webhook,
@@ -1327,6 +1327,79 @@ function healthSignature(r) {
   return [r.telegram,r.webhook,r.gemini,r.kv,r.recentDeliveryError?"delivery":"",r.pending>20?"queue":""].join("|");
 }
 
+
+const ADMISSION_ALERT_KEY = "diagnostics:admission";
+
+function healthAlertOwner(env) {
+  const owner = String(env.ADMIN_USER_ID || "").trim();
+  const destination = String(env.HEALTH_ALERT_CHAT_ID || "").trim();
+  return /^[1-9]\d*$/.test(owner) && owner === destination
+    ? owner : null;
+}
+
+async function reportAdmissionHealth(env, ready) {
+  const owner = healthAlertOwner(env);
+  if (!owner || !env.CHAT_HISTORY) return;
+
+  try {
+    const previous = await env.CHAT_HISTORY.get(ADMISSION_ALERT_KEY);
+    if (ready ? previous !== "blocked" : previous === "blocked") return;
+
+    await env.CHAT_HISTORY.put(
+      ADMISSION_ALERT_KEY, ready ? "ready" : "blocked"
+    );
+
+    await diagnosticTelegram(env, "sendMessage", {
+      chat_id: owner,
+      text: ready
+        ? "🟢 D1: допуск восстановлен."
+        : "🚨 D1: допуск не подтверждён. Обработка остановлена. Возможна плановая пауза."
+    });
+  } catch (_) {
+    console.error("Admission health notification failed");
+  }
+}
+
+
+async function reportDailyVestiHealth(env, today, now = Date.now()) {
+  const owner = healthAlertOwner(env);
+  if (!owner || getMoscowDateFromTimestamp(now) !== today ||
+      now < Date.parse(today + "T21:30:00+03:00")) return;
+
+  const key = "diagnostics:daily-alert:" + today;
+  const chatId = "-1002290448910";
+  const start = Date.parse(today + "T00:00:00+03:00");
+
+  try {
+    if (await env.CHAT_HISTORY.get(key)) return;
+
+    const row = await env.BAD_VESTI_DB.prepare(
+      "SELECT (SELECT status FROM daily_vesti_attempts WHERE day=? AND chat_id=?) AS status, EXISTS (SELECT 1 FROM group_history h JOIN group_history_state s ON s.chat_id=h.chat_id WHERE h.chat_id=? AND s.expires_at>? AND h.timestamp>=? AND h.timestamp<?) AS has_messages"
+    ).bind(today,chatId,chatId,now,start,start+86400000).first();
+
+    if (!row || ![0,1].includes(row.has_messages) ||
+        ![null,"claimed","failed","sent","skipped"].includes(row.status)) return;
+
+    if (row.status === "sent" || row.status === "skipped" ||
+        (row.status === null && !row.has_messages)) return;
+
+    const reason = row.status === "failed"
+      ? "Ошибка или неподтверждённая отправка"
+      : row.status === "claimed"
+        ? "Результат попытки ещё не подтверждён"
+        : "Нет записи о попытке при наличии сообщений";
+
+    await env.CHAT_HISTORY.put(key,"attempted",{expirationTtl:172800});
+
+    await diagnosticTelegram(env,"sendMessage",{
+      chat_id:owner,
+      text:"⚠️ BAD COMPANY — вечерние вести\nДата: "+today+"\n"+reason
+    });
+  } catch (_) {
+    console.error("Daily Vesti diagnostic unavailable");
+  }
+}
+
 async function runHealth(env) {
   let prev = null;
   try {prev = await env.CHAT_HISTORY.get(HEALTH_KEY,"json");} catch (_) {}
@@ -1338,8 +1411,9 @@ async function runHealth(env) {
   const healthy = r.telegram==="ok" && r.webhook==="ok" && r.gemini==="ok" && r.kv==="ok" && !r.recentDeliveryError && !(r.pending>20);
   console.log("health",JSON.stringify(r));
   // Alerts only to explicitly configured destination; default is silent.
-  if (env.HEALTH_ALERT_CHAT_ID && r.telegram==="ok" && (r.repaired || (prev ? healthSignature(prev)!==healthSignature(r) : !healthy))) {
-    try {await sendTelegram(env,env.HEALTH_ALERT_CHAT_ID,(healthy?"🟢 Системы восстановлены или проверены\n":"⚠️ Изменение состояния систем\n")+healthText(r));} catch (_) {console.error("Health alert delivery failed");}
+  const owner = healthAlertOwner(env);
+  if (owner && r.telegram==="ok" && (r.repaired || (prev ? healthSignature(prev)!==healthSignature(r) : !healthy))) {
+    try {await sendTelegram(env,owner,(healthy?"🟢 Системы восстановлены или проверены\n":"⚠️ Изменение состояния систем\n")+healthText(r));} catch (_) {console.error("Health alert delivery failed");}
   }
 }
 
@@ -1381,15 +1455,24 @@ export default {
     try {
       const gate = await requireHistoryGate(env);
       operation = await admitOperation(env, "cron", gate);
-    } catch (_) { console.warn("History admission closed; cron skipped"); return; }
+    } catch (_) {
+      console.warn("History admission closed; cron skipped");
+      if (controller.cron === HEALTH_CRON)
+        ctx.waitUntil(reportAdmissionHealth(env,false));
+      return;
+    }
     env = operation.env;
     ctx.waitUntil((async () => {
       try {
         const today=dailyWindow(controller);
         const jobs = controller.cron === HEALTH_CRON
-          ? [runHealth(env), cleanupTelegramUpdates(env, operation.gate), cleanupGroupHistory(env, operation.gate), cleanupDailyAttempts(env,operation.gate)]
+          ? [runHealth(env), reportAdmissionHealth(env,true), cleanupTelegramUpdates(env, operation.gate), cleanupGroupHistory(env, operation.gate), cleanupDailyAttempts(env,operation.gate)]
           : [];
-        if(today)jobs.push(runDailyVesti(env,today,operation.gate));
+        if(today)jobs.push((async () => {
+          await runDailyVesti(env,today,operation.gate);
+          if(controller.cron === HEALTH_CRON)
+            await reportDailyVestiHealth(env,today);
+        })());
         // Wait for ALL branches even when one rejects.
         const outcomes = await Promise.allSettled(jobs);
         if (outcomes.some(item => item.status === "rejected")) markOperationUncertain(env);
