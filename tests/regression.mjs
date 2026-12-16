@@ -36,7 +36,7 @@ const math=Object.create(Math); math.random=()=>random;
 const mockConsole={log(...a){events.push(a);},warn(...a){events.push(a);},error(...a){errors.push(a.map(String).join(' '));}};
 class MockResponse {constructor(body,opts={}){this.body=body;this.status=opts.status||200;}}
 // Exact production file is not edited; only the entry declaration is replaced in the test runtime.
-const compiled=new Function('fetch','console','AbortSignal','Response','Math',source.replace('export default {','const worker = {')+'\nreturn {worker,checkHealth,runHealth,generateWithGemini,sendTelegram,statisticsText,getStatistics,getMoscowDayKey,cleanPrediction};');
+const compiled=new Function('fetch','console','AbortSignal','Response','Math',source.replace('export default {','const worker = {')+'\nreturn {worker,checkHealth,runHealth,generateWithGemini,sendTelegram,statisticsText,getStatistics,getMoscowDayKey,cleanPrediction,readD1Health,d1HealthText};');
 const mod=compiled(fakeFetch,mockConsole,{timeout(){}},MockResponse,math);
 const env={BOT_TOKEN:'test-token',GEMINI_API_KEY:'test-key',WEBHOOK_SECRET:'test-secret',BAD_VESTI_DB:D1,CHAT_HISTORY:KV,AUTO_CHAT_IDS:'-5497814989',ADMIN_USER_ID:'123',CF_ACCOUNT_ID:'0123456789abcdef0123456789abcdef',ANALYTICS_READ_TOKEN:'test-read',VESTI_METRICS:{writeDataPoint(x){metrics.push(x);}}};
 let idCounter=0,updateCounter=0,passed=0;
@@ -92,6 +92,16 @@ await msg('/admin',{id:123,user:123,type:'private'});check('authorized admin men
 await msg('/admin',{id:456,user:456,type:'private'});await msg('/admin',{user:123});await cb(456,'admin:stats');await cb(123,'admin:stats',-99,'group');check('non-owner and group admin access denied',sent.length===before+1);
 await msg('/status',{id:123,user:123,type:'private'});check('standalone status hidden even for owner',sent.length===before+1);
 await cb(123,'admin:status');check('authorized diagnostics callback',sent.at(-1).text.includes('диагностика')&&sent.at(-1).text.includes('KV: ok'));
+// Owner-only D1 diagnostics use synthetic data and never generate AI.
+check('owner report includes D1 snapshot',sent.at(-1).text.includes('D1: чтение OK')&&sent.at(-1).text.includes('BAD COMPANY — память: 0/200'));
+const diagBefore=countCalls(':generateContent');
+const emptyDiag=await mod.readD1Health(env);
+check('empty family history is explicit',emptyDiag.status==='read_ok'&&emptyDiag.count===0&&emptyDiag.latest===null&&emptyDiag.daily==='no_attempt');
+check('missing D1 is not healthy',(await mod.readD1Health({...env,BAD_VESTI_DB:undefined})).status==='error');
+check('diagnostic failure text is explicit',mod.d1HealthText({status:'error'}).includes('недоступны'));
+check('initiative opt-in is exact',(await mod.readD1Health({...env,AUTO_CHAT_IDS:'-1002290448910'})).initiative===true&&emptyDiag.initiative===false);
+check('diagnostics do not generate AI',countCalls(':generateContent')===diagBefore);
+check('current admin operation excluded',sent.at(-1).text.includes('0 активных / 0 неопределённых'));
 await cb(123,'admin:stats');check('analytics weighted aggregation',sent.at(-1).text.includes('80.0%')&&sent.at(-1).text.includes('1.50 сек.'));
 let queries=countCalls('/analytics_engine/sql');await cb(123,'admin:stats');check('stats cache avoids immediate SQL request',countCalls('/analytics_engine/sql')===queries);
 check('missing analytics settings handled',await mod.getStatistics({})===null);
