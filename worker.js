@@ -1184,9 +1184,10 @@ async function adminStatistics(env, chatId) {
   await adminMessage(env,chatId,text);
 }
 
-// Owner-only diagnostic snapshot; no message content or identifiers are returned.
+// Owner-only diagnostic sample; no message content or identifiers are returned.
+// Independent read queries may observe concurrent updates; never repair or clear records here.
 async function readD1Health(env) {
-  const now = Date.now(), chatId = "-1002290448910", day = getMoscowDayKey();
+  const now = Date.now(), chatId = "-1002290448910", day = getMoscowDateFromTimestamp(now);
   const result = {status:"error",gate:"unknown"};
   try {
     const gate = await groupHistoryReady(env);
@@ -1202,7 +1203,8 @@ async function readD1Health(env) {
       "SELECT status FROM daily_vesti_attempts WHERE day=? AND chat_id=?"
     ).bind(day,chatId).first();
     if (![ops?.active,ops?.uncertain,history?.n].every(n=>Number.isSafeInteger(n)&&n>=0) ||
-        history.n>200 || (history.n>0&&!Number.isSafeInteger(history.latest)) ||
+        history.n>200 || (history.n===0?history.latest!==null:
+          !Number.isSafeInteger(history.latest)||!Number.isFinite(new Date(history.latest).getTime())) ||
         (daily&&!["claimed","sent","failed","skipped"].includes(daily.status))) throw Error("Invalid diagnostic data");
     return {status:"read_ok",gate:result.gate,active:ops.active,uncertain:ops.uncertain,
       count:history.n,latest:history.latest,day,daily:daily?.status||"no_attempt",
@@ -1212,11 +1214,19 @@ async function readD1Health(env) {
 
 function d1HealthText(d) {
   if (!d || d.status!=="read_ok") return "⚠️ D1: данные диагностики недоступны";
-  return ["D1: чтение OK; шлюз: "+d.gate,
-    "Операции (без текущей проверки): "+d.active+" активных / "+d.uncertain+" неопределённых",
+  const dailyLabels = {
+    no_attempt:"нет записи о попытке",
+    claimed:"попытка зарезервирована, итог ещё не подтверждён",
+    sent:"отправка подтверждена API Telegram",
+    failed:"ошибка или неподтверждённая отправка",
+    skipped:"пропуск: найден прежний маркер отправки"
+  };
+  return ["D1: чтение OK; допуск: "+(d.gate==="ready"?"открыт":"⚠️ закрыт или не подтверждён"),
+    "Журнал операций (без текущей проверки): "+d.active+" без отметки неопределённости / "+d.uncertain+" неопределённых",
+    "Записи журнала могут быть оставлены незавершёнными.",
     "BAD COMPANY — память: "+d.count+"/200",
     "Последнее сообщение: "+(d.latest===null?"нет данных":new Date(d.latest).toLocaleString("ru-RU",{timeZone:"Europe/Moscow"})+" МСК"),
-    "Вечерние вести ("+d.day+"): "+d.daily,
+    "Вечерние вести ("+d.day+"): "+dailyLabels[d.daily],
     "Инициатива (настройка): "+(d.initiative?"включена":"выключена")].join("\n");
 }
 
