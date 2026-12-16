@@ -36,7 +36,7 @@ const math=Object.create(Math); math.random=()=>random;
 const mockConsole={log(...a){events.push(a);},warn(...a){events.push(a);},error(...a){errors.push(a.map(String).join(' '));}};
 class MockResponse {constructor(body,opts={}){this.body=body;this.status=opts.status||200;}}
 // Exact production file is not edited; only the entry declaration is replaced in the test runtime.
-const compiled=new Function('fetch','console','AbortSignal','Response','Math',source.replace('export default {','const worker = {')+'\nreturn {worker,checkHealth,runHealth,generateWithGemini,sendTelegram,statisticsText,getStatistics,getMoscowDayKey,cleanPrediction,readD1Health,d1HealthText,reportDailyVestiHealth};');
+const compiled=new Function('fetch','console','AbortSignal','Response','Math',source.replace('export default {','const worker = {')+'\nreturn {worker,checkHealth,runHealth,generateWithGemini,sendTelegram,statisticsText,getStatistics,getMoscowDayKey,cleanPrediction,readD1Health,d1HealthText,reportDailyVestiHealth,initiativeCandidate,initiativeSensitive,maybeJoinConversation};');
 const mod=compiled(fakeFetch,mockConsole,{timeout(){}},MockResponse,math);
 const env={BOT_TOKEN:'test-token',GEMINI_API_KEY:'test-key',WEBHOOK_SECRET:'test-secret',BAD_VESTI_DB:D1,CHAT_HISTORY:KV,AUTO_CHAT_IDS:'-5497814989',ADMIN_USER_ID:'123',CF_ACCOUNT_ID:'0123456789abcdef0123456789abcdef',ANALYTICS_READ_TOKEN:'test-read',VESTI_METRICS:{writeDataPoint(x){metrics.push(x);}}};
 let idCounter=0,updateCounter=0,passed=0;
@@ -82,6 +82,67 @@ let before=sent.length;await msg('Продолжение беседы');check('c
 await msg('Другая группа',{id:-999});check('unapproved group not joined',sent.length===before);
 await msg('bot text',{fromBot:true});check('bot message ignored',sent.length===before);
 await KV.put('auto_chat_last:-5497814989',String(Date.now()-16*60000));aiText='SKIP';await msg('Другая смешная реплика');check('SKIP produces no chat reply',sent.length===before);aiText='Тестовый ответ.';
+
+{
+  const m={chat:{type:"supergroup"},from:{id:7}};
+  const normal="Сегодня пицца снова победила силу воли";
+  check("normal group message eligible",
+    mod.initiativeCandidate(m,normal,false));
+  check("private chat excluded",
+    !mod.initiativeCandidate({...m,chat:{type:"private"}},normal,false));
+  check("serious topic excluded",
+    !mod.initiativeCandidate(m,"Сегодня случилась беда, человек в больнице",false));
+  check("forward excluded",
+    !mod.initiativeCandidate({...m,forward_origin:{}},normal,false));
+  check("addressed message excluded",
+    !mod.initiativeCandidate(m,"@someone посмотри на эту смешную историю",false));
+  check("links excluded",
+    !mod.initiativeCandidate(m,"Посмотрите https://example.com",false));
+  check("direct reply excluded",
+    !mod.initiativeCandidate({...m,reply_to_message:{}},normal,false));
+  check("bot message excluded",
+    !mod.initiativeCandidate({...m,from:{is_bot:true}},normal,false));
+}
+
+{
+  const {sql:db,db:binding}=makeLocalD1();
+  const id="-9876543210", now=Date.now();
+  const storage=new Map();
+  const e={...env,AUTO_CHAT_IDS:id,BAD_VESTI_DB:binding,CHAT_HISTORY:{
+    async get(k){return storage.get(k)??null;},
+    async put(k,v){storage.set(k,v);}
+  }};
+  const m={chat:{id:Number(id),type:"supergroup"},from:{id:7},message_id:1};
+  const text="Сегодня пицца снова победила силу воли";
+  db.prepare("INSERT INTO group_history_state(chat_id,expires_at) VALUES(?,?)").run(id,now+86400000);
+  const insert=db.prepare("INSERT INTO group_history(chat_id,entry_key,name,text,date,timestamp) VALUES(?,?,?,?,?,?)");
+  for(let i=0;i<3;i++)insert.run(id,String(i),"test",i===2?"Человек в больнице":text,"test",now);
+
+  const oldRandom=random,oldAI=aiText;
+  random=0.01;
+  try {
+    let n=countCalls(':generateContent');
+    await mod.maybeJoinConversation(e,m,text);
+    check("sensitive history prevents AI call",
+      countCalls(':generateContent')===n&&storage.size===0);
+
+    db.prepare("UPDATE group_history SET text=?").run(text);
+    storage.set("auto_chat_last:"+id,"invalid");
+    await mod.maybeJoinConversation(e,m,text);
+    check("invalid cooldown prevents AI call",countCalls(':generateContent')===n);
+
+    storage.clear();
+    aiText="SKIP.";
+    let messages=sent.length;
+    await mod.maybeJoinConversation(e,m,text);
+    check("SKIP with punctuation is not sent",
+      countCalls(':generateContent')===n+1&&sent.length===messages);
+  } finally {
+    random=oldRandom;
+    aiText=oldAI;
+    db.close();
+  }
+}
 check('evening cron dispatches daily Vesti',await cron('0 18 * * *')===1&&sent.some(x=>x.text.startsWith('🌙 ВЕЧЕРНИЕ ВЕСТИ')));
 before=sent.length;await cron('0 18 * * *');check('evening sent markers prevent immediate repeat',sent.length===before);
 check('health cron writes status',await cron('*/15 * * * *')===1&&JSON.parse(await KV.get('diagnostics:last')).kv==='ok');
