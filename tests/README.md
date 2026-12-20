@@ -8,6 +8,7 @@
 node --input-type=module --check < worker.js
 node tests/regression.mjs
 node tests/stability.mjs
+node tests/memory.mjs
 node tests/deduplication.mjs
 node tests/group-history.mjs
 node tests/history-snapshot.mjs
