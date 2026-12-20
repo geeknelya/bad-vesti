@@ -30,6 +30,7 @@ const fakeFetch = async (url, opts={}) => {
 const KV={
   async get(k,type){const v=records.get(k)?.value??null;return type==='json'&&v!==null?JSON.parse(v):v;},
   async put(k,v,options={}){records.set(k,{value:String(v),options});},
+  async delete(k){records.delete(k);},
   async list({prefix}){return{keys:[...records.keys()].filter(k=>k.startsWith(prefix)).map(name=>({name})),list_complete:true};}
 };
 const math=Object.create(Math); math.random=()=>random;
@@ -150,7 +151,7 @@ check('health cron writes status',await cron('*/15 * * * *')===1&&JSON.parse(awa
 check('unknown cron does not run',await cron('unknown')===0);
 env.WEBHOOK_SECRET='test-secret';before=sent.length;
 check('wrong webhook secret denied',(await req({},'wrong')).status===403);
-await msg('/admin',{id:123,user:123,type:'private'});check('authorized admin menu three buttons',sent.at(-1).reply_markup.inline_keyboard.length===3);
+await msg('/admin',{id:123,user:123,type:'private'});check('authorized admin menu includes memory',sent.at(-1).reply_markup.inline_keyboard.length===4&&sent.at(-1).reply_markup.inline_keyboard.flat().some(b=>b.callback_data==='admin:memory'));
 await msg('/admin',{id:456,user:456,type:'private'});await msg('/admin',{user:123});await cb(456,'admin:stats');await cb(123,'admin:stats',-99,'group');check('non-owner and group admin access denied',sent.length===before+1);
 await msg('/status',{id:123,user:123,type:'private'});check('standalone status hidden even for owner',sent.length===before+1);
 await cb(123,'admin:status');check('authorized diagnostics callback',sent.at(-1).text.includes('диагностика')&&sent.at(-1).text.includes('KV: ok'));
@@ -608,15 +609,16 @@ for(const command of ['/chatid','/admin']){
 {
  const beforeHistory=groupSnapshot(), beforeKV=JSON.stringify([...records]);
  const beforeAI=countCalls(':generateContent'), beforeTyping=countCalls('/sendChatAction');
- let helpText;
+ let helpText,privateHelpText;
  for(const [command,type] of [['/help','group'],['/помощь','group'],['/HELP@Test_bot','supergroup'],['/ПОМОЩЬ@TEST_BOT','private'],['/help','private'],['/помощь','private']]){
   const oldSent=sent.length, target=type==='private'?77:-5497814989;
   const response=await msg(command,{id:target,type,user:77});
   const delivery=sent.at(-1);
   check('help response and routing: '+command+' '+type,response.status===200&&sent.length===oldSent+1&&delivery.chat_id===target&&delivery.reply_to_message_id===idCounter);
-  helpText??=delivery.text;
-  check('same static help text: '+command+' '+type,delivery.text===helpText);
+  if(type==="private")privateHelpText??=delivery.text;else helpText??=delivery.text;
+  check('same static help text: '+command+' '+type,delivery.text===(type==="private"?privateHelpText:helpText));
  }
+ check('memory commands not in public menu and privacy command private only',!/(?:\/remember|\/memory|\/forget|\/admin_memory)/.test(helpText)&&privateHelpText.includes('/forget'));
  check('help lists public commands and aliases',['/vesti','/zodiac','/goroskop','/predskazanie','/chatid','/help','/помощь'].every(c=>helpText.includes(c))&&!/\/(?:admin|status)\b/i.test(helpText));
  for(const type of ['group','private']){
   const oldSent=sent.length;
@@ -636,5 +638,24 @@ for(const [mode,uncertain] of [['http-403',false],['timeout',true]]){
   j.fault(mode);
   check('help delivery preserves journal semantics: '+mode,(await j.req(1,'/help')).status===200&&j.claims()===1&&j.counts().sends===1&&j.pending().length===Number(uncertain)&&(!uncertain||j.pending()[0].uncertain===1));
  }finally{j.database.close();}
+}
+// Automatic memory management is owner-private only; old aliases are inert.
+{
+ const beforeAI=countCalls(':generateContent'), beforeSent=sent.length;
+ env.MEMORY_CHAT_IDS='-1002290448910';
+ await msg('/remember old public note',{id:-1002290448910,user:123});
+ await msg('/memory',{id:77,user:77,type:'private'});
+ await msg('/admin_remember spoof',{id:-1002290448910,user:123});
+ await msg('/admin_remember spoof',{id:77,user:77,type:'private'});
+ await cb(77,'admin:memory');await cb(123,'admin:memory',-99,'group');
+ check('public and unauthorized memory controls inert',sent.length===beforeSent&&countCalls(':generateContent')===beforeAI);
+ await msg('/admin_remember family synthetic note',{id:123,user:123,type:'private'});
+ check('private owner can add shared note',sql.prepare("SELECT note FROM memory_notes WHERE chat_id=?").get('-1002290448910')?.note==='family synthetic note');
+ await cb(123,'admin:memory');
+ check('private owner memory callback returns status',sent.at(-1).text.includes('Автоматическая память: включена')&&sent.at(-1).text.includes('family synthetic note'));
+ await msg('/admin_forget',{id:123,user:123,type:'private'});
+ check('admin forget removes only note',!sql.prepare("SELECT note FROM memory_notes WHERE chat_id=?").get('-1002290448910'));
+ check('admin memory commands never call AI',countCalls(':generateContent')===beforeAI);
+ delete env.MEMORY_CHAT_IDS;
 }
 console.log(`\n${passed}/${passed} local mock checks passed. Expected synthetic error logs: ${errors.length}. No network calls. No production changes.`);

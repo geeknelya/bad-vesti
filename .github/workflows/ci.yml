@@ -38,6 +38,8 @@ jobs:
         run: node tests/regression.mjs
       - name: Test stability update (local SQLite and mock APIs)
         run: node tests/stability.mjs
+      - name: Test memory update (local SQLite and mock APIs)
+        run: node tests/memory.mjs
       - name: Test D1 deduplication (local SQLite)
         run: node tests/deduplication.mjs
       - name: Test group history (local SQLite)

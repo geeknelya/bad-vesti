@@ -16,7 +16,7 @@ const options={modules:true,script:'export default {fetch(){return new Response(
 const mf=new Miniflare(typeof convertV4MiniflareOptions==='function'?convertV4MiniflareOptions(options):options);
 try {
   const db=await mf.getD1Database('DB');
-  for(const file of ['0001_telegram_updates.sql','0002_group_history.sql','0003_generation_limits.sql']){
+  for(const file of ['0001_telegram_updates.sql','0002_group_history.sql','0003_generation_limits.sql','0004_memory.sql']){
     const ddl=fs.readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8').replace(/^\s*--.*$/gm,'');
     for(const stmt of ddl.split(';').map(s=>s.trim()).filter(Boolean)) await db.prepare(stmt).run();
   }
@@ -76,6 +76,20 @@ try {
   assert.ok(Number.isSafeInteger(inventory.rows_read)&&inventory.rows_read<100,'inventory must use expiry index');
   assert.equal((await db.prepare('SELECT count(*) n FROM group_history_state').first()).n,1001);
   console.log('D1_MAINTENANCE '+JSON.stringify({emptyMarkers:1000,cleanup:{read:cleanup.rows_read,write:cleanup.rows_written},inventory:{read:inventory.rows_read,write:inventory.rows_written}}));
+  // Opt-in group with 500 retained rows; metrics are emulator observations.
+  const expandedId='-9001';
+  await db.prepare('INSERT INTO group_history_state VALUES (?,?)').bind(expandedId,now+3600000).run();
+  await db.prepare("WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<500) INSERT INTO group_history(chat_id,entry_key,name,text,date,timestamp) SELECT ?, 'message:'||n,'Test','synthetic','date',? FROM seq").bind(expandedId,now).run();
+  const expandedEnv={...env,MEMORY_CHAT_IDS:expandedId};
+  const expandedMessage={...message(501),chat:{id:Number(expandedId),type:'group',title:'Test'}};
+  assert.equal(await api.saveChatMessage(expandedEnv,expandedMessage,91001),true);
+  const expanded=summarize('expanded-500-group-write');
+  assert.equal((await db.prepare('SELECT count(*) n FROM group_history WHERE chat_id=?').bind(expandedId).first()).n,500);
+  assert.ok(expanded.read<=600,'500-row history must avoid redundant scans');
+  assert.equal(await api.saveChatMessage(expandedEnv,expandedMessage,91001),false);
+  const expandedReplay=summarize('expanded-500-duplicate-update');
+  assert.equal(expandedReplay.write,0);
+  assert.ok(expandedReplay.read<=20);
   // End-to-end accounting for the actual family-bot paths, including
   // admission, readiness, claims, journal completion and cron.
   let clock=Date.parse('2026-12-12T18:00:00Z');
@@ -167,5 +181,14 @@ try {
     const estimate=Object.fromEntries(Object.keys(totals).map(k=>[k,workload.reduce((n,[v,count])=>n+v[k]*count,0)]));
     console.log('D1_FAMILY_ESTIMATE '+JSON.stringify({groupMessages:messages,duplicateWebhooks:Math.ceil(messages*.05),manualVesti:5,privateReplies:20,healthTicks:96,eveningGroups:2,...estimate}));
   }
+  // Measure the opt-in automatic lookup after existing estimates. The
+  // request includes a recognised topic and multiple matching keywords.
+  familyEnv.MEMORY_CHAT_IDS='-10';
+  await db.prepare("DELETE FROM group_history WHERE chat_id='-10'").run();
+  await db.prepare("WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<500) INSERT INTO group_history(chat_id,entry_key,name,text,date,timestamp) SELECT '-10','memory:'||n,'Test','играем в бинго веселая команда','date',? FROM seq").bind(clock-1000).run();
+  assert.equal((await request(11000,'Бэд играем в бинго веселая команда')).status,200);
+  const related=report('expanded-automatic-memory-dialogue');
+  assert.equal(related.gemini,1,'memory must reuse the regular dialogue generation');
+  assert.ok(related.read<=1300,'expanded memory reads remain bounded');
   console.log('Local D1 metering complete; emulator metadata is not production billing evidence.');
 } finally {await mf.dispose();}
