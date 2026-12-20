@@ -16,7 +16,7 @@ const options={modules:true,script:'export default {fetch(){return new Response(
 const mf=new Miniflare(typeof convertV4MiniflareOptions==='function'?convertV4MiniflareOptions(options):options);
 try {
   const db=await mf.getD1Database('DB');
-  for(const file of ['0001_telegram_updates.sql','0002_group_history.sql']){
+  for(const file of ['0001_telegram_updates.sql','0002_group_history.sql','0003_generation_limits.sql']){
     const ddl=fs.readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8').replace(/^\s*--.*$/gm,'');
     for(const stmt of ddl.split(';').map(s=>s.trim()).filter(Boolean)) await db.prepare(stmt).run();
   }
