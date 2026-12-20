@@ -81,7 +81,7 @@ await msg('Обычная смешная реплика');check('opt-in spontane
 let before=sent.length;await msg('Продолжение беседы');check('cooldown prevents next spontaneous reply',sent.length===before);
 await msg('Другая группа',{id:-999});check('unapproved group not joined',sent.length===before);
 await msg('bot text',{fromBot:true});check('bot message ignored',sent.length===before);
-await KV.put('auto_chat_last:-5497814989',String(Date.now()-16*60000));aiText='SKIP';await msg('Другая смешная реплика');check('SKIP produces no chat reply',sent.length===before);aiText='Тестовый ответ.';
+sql.prepare("UPDATE generation_limits SET expires_at=? WHERE scope=?").run(Date.now()-1,"initiative:-5497814989");await KV.put('auto_chat_last:-5497814989',String(Date.now()-16*60000));aiText='SKIP';await msg('Другая смешная реплика');check('SKIP produces no chat reply',sent.length===before);aiText='Тестовый ответ.';
 
 {
   const m={chat:{type:"supergroup"},from:{id:7}};
@@ -107,6 +107,7 @@ await KV.put('auto_chat_last:-5497814989',String(Date.now()-16*60000));aiText='S
 {
   const {sql:db,db:binding}=makeLocalD1();
   const id="-9876543210", now=Date.now();
+  db.prepare("INSERT INTO group_history_control(singleton,snapshot_id,ready) VALUES(1,?,1)").run("b".repeat(64));
   const storage=new Map();
   const e={...env,AUTO_CHAT_IDS:id,BAD_VESTI_DB:binding,CHAT_HISTORY:{
     async get(k){return storage.get(k)??null;},

@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 
 export function makeLocalD1() {
   const sql = new DatabaseSync(':memory:');
-  for (const name of ['0001_telegram_updates.sql','0002_group_history.sql']) {
+  for (const name of ['0001_telegram_updates.sql','0002_group_history.sql','0003_generation_limits.sql']) {
     sql.exec(fs.readFileSync(new URL('../migrations/'+name,import.meta.url),'utf8'));
   }
   let failAt = -1;
