@@ -312,7 +312,8 @@ metadataError=false;await mod.runHealth(env);check('health recovery sends mock a
   db.close();
 }
 
-aiError=true;await msg('Бэд, привет');check('Gemini error metric and friendly fallback',metrics.some(x=>x.blobs[0]==='gemini_error')&&sent.at(-1).text.includes('недоступны'));
+aiError=true;await msg('Бэд, пожалуйста, без шуток. Мне сейчас тяжело.');
+check('Gemini error metric and neutral dialogue fallback',metrics.some(x=>x.blobs[0]==='gemini_error')&&sent.at(-1).text==='Сейчас не получилось ответить. Попробуй ещё раз чуть позже.');
 aiError=false;sendError=true;try{await mod.sendTelegram(env,123,'synthetic');assert.fail('expected error');}catch(e){if(e.code==='ERR_ASSERTION')throw e;}sendError=false;check('Telegram failure metric',metrics.some(x=>x.blobs[0]==='telegram_error'));
 check('metric schema carries no user ID/text',metrics.every(x=>x.blobs.length===1&&x.indexes.length===1&&x.indexes[0]==='bad-vesti'&&x.doubles.length===1));
 check('metrics optional when binding absent',await mod.generateWithGemini({...env,VESTI_METRICS:undefined},'test')==='Тестовый ответ.');
@@ -657,5 +658,24 @@ for(const [mode,uncertain] of [['http-403',false],['timeout',true]]){
  check('admin forget removes only note',!sql.prepare("SELECT note FROM memory_notes WHERE chat_id=?").get('-1002290448910'));
  check('admin memory commands never call AI',countCalls(':generateContent')===beforeAI);
  delete env.MEMORY_CHAT_IDS;
+}
+// Inspect the actual outbound prompt, not the model's canned mock answer.
+{
+  async function systemFor(label, text, options) {
+    const offset = calls.length, sentBefore = sent.length;
+    const response = await msg(text, options);
+    const generated = calls.slice(offset).filter(call => call.url.includes(':generateContent'));
+    check(label+' uses one generation and sends one reply',
+      response.status === 200 && generated.length === 1 && sent.length === sentBefore + 1);
+    return JSON.parse(generated[0].opts.body).systemInstruction.parts[0].text;
+  }
+  const group = {id:-70001, user:70001, type:'group'};
+  const banter = await systemFor('addressed group', 'Бэд, опять кот занял моё кресло', group);
+  const serious = await systemFor('private dialogue', 'Мне сегодня тяжело, давай без шуток.', {id:70002, user:70002, type:'private'});
+  const news = await systemFor('/vesti', '/vesti', group);
+  check('dialogue allows banter about the situation but honours serious requests',
+    banter === serious && banter.includes('подкалывай ситуацию, а не человека') && serious.includes('«без шуток» отвечай без подколов'));
+  check('dark humour stays available without a larger dialogue instruction', banter.includes('чёрный юмор') && Buffer.byteLength(banter) <= Buffer.byteLength(news));
+  check('news keeps its separate editorial voice', news !== banter && news.includes('Чёрный юмор, сарказм, мат без стеснения.'));
 }
 console.log(`\n${passed}/${passed} local mock checks passed. Expected synthetic error logs: ${errors.length}. No network calls. No production changes.`);
