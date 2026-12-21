@@ -23,6 +23,10 @@ const SYSTEM_PROMPT = `
 
 `;
 
+const DIALOGUE_PROMPT = `Ты — Бэд Вести из BAD COMPANY. Пиши как свой в чате: коротко, по-русски, без Markdown и вступлений про ИИ.
+На вопрос ответь по делу. В дружеском трёпе подкалывай ситуацию, а не человека. Мемы, сарказм, чёрный юмор и мат уместны, но не обязательны.
+Когда человеку тяжело, откликнись на то, что он рассказал. В серьёзном разговоре и по просьбе «без шуток» отвечай без подколов и мата. Не выдумывай факты и события.`;
+
 const HOROSCOPE_PROMPT = `
 
 Ты — Бэд Вести, автор самого несерьёзного гороскопа в интернете.
@@ -2030,7 +2034,9 @@ export default {
       try {
         answer = await generateWithGemini(
           env,
-          prompt,SYSTEM_PROMPT,isVestiCommand?"manual_vesti":"dialogue"
+          prompt,
+          isVestiCommand ? SYSTEM_PROMPT : DIALOGUE_PROMPT,
+          isVestiCommand ? "manual_vesti" : "dialogue"
         );
       } catch (error) {
         console.error("AI unavailable");
@@ -2038,7 +2044,9 @@ export default {
         await sendTelegram(
           env,
           chatId,
-          "Бля, у меня обе мозговые извилины временно недоступны. Попробуй ещё раз чуть позже 🤡",
+          isVestiCommand
+            ? "Бля, у меня обе мозговые извилины временно недоступны. Попробуй ещё раз чуть позже 🤡"
+            : "Сейчас не получилось ответить. Попробуй ещё раз чуть позже.",
           message.message_id
         );
 
