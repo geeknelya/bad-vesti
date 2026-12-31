@@ -1897,7 +1897,7 @@ export default {
       }
 
       const commandMatch = text.match(
-        /^\/(vesti|goroskop|predskazanie|zodiac|chatid|status|admin|remember|memory|forget|admin_memory|admin_remember|admin_forget)(?:@(\w+))?(?:\s+([\s\S]*))?$/i
+        /^\/(vesti|goroskop|predskazanie|zodiac|chatid|status|admin|remember|memory|forget|admin_memory|admin_remember|admin_forget|say)(?:@(\w+))?(?:\s+([\s\S]*))?$/i
       );
 
       let command = null;
@@ -1932,9 +1932,29 @@ export default {
         return new Response("OK");
       }
 
+      // Manual owner-only broadcast: no model, no reply link, no alternate destination.
+      if (commandMatch && commandMatch[1].toLowerCase() === "say") {
+        if (command !== "say" || !isPrivateAdmin(env,message.from,message.chat)) return new Response("OK");
+        if (!argument || argument.length > 4096) {
+          await sendTelegram(env,chatId,"Используй /say текст (от 1 до 4096 символов). Сообщение будет опубликовано в BAD COMPANY.");
+          return new Response("OK");
+        }
+        try {
+          await sendTelegram(env,FAMILY_MEMORY_CHAT_ID,argument);
+        } catch (error) {
+          const status = error?.confirmedRejection
+            ? "❌ Telegram отклонил публикацию. Сообщение не отправлено."
+            : "⚠️ Результат отправки неизвестен. Проверь семейный чат, прежде чем повторять команду.";
+          await sendTelegram(env,chatId,status);
+          return new Response("OK");
+        }
+        await sendTelegram(env,chatId,"✅ Сообщение опубликовано в BAD COMPANY.");
+        return new Response("OK");
+      }
+
       if (commandMatch && ["admin","status"].includes(commandMatch[1].toLowerCase())) {
         if (command !== "admin" || !isPrivateAdmin(env,message.from,message.chat)) return new Response("OK");
-        await adminMessage(env,chatId,"🔐 BAD VESTI — панель администратора\n\nВыбери нужный раздел.");
+        await adminMessage(env,chatId,"🔐 BAD VESTI — панель администратора\n\n/say текст — отправить сообщение в BAD COMPANY от имени бота.\n\nВыбери нужный раздел.");
         return new Response("OK");
       }
 
