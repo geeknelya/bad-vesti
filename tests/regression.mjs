@@ -659,6 +659,32 @@ for(const [mode,uncertain] of [['http-403',false],['timeout',true]]){
  check('admin memory commands never call AI',countCalls(':generateContent')===beforeAI);
  delete env.MEMORY_CHAT_IDS;
 }
+// Owner-only exact-text broadcast. No external calls: fakeFetch intercepts Telegram.
+{
+ const beforeAI=countCalls(':generateContent'), beforeSent=sent.length;
+ const owner={id:123,user:123,type:'private'};
+ await msg('/say unauthorized',{id:77,user:77,type:'private'});
+ await msg('/say public',{id:-1002290448910,user:123});
+ await msg('/say@Other_bot wrong target',owner);
+ check('say rejected outside owner private chat and wrong bot',sent.length===beforeSent&&countCalls(':generateContent')===beforeAI);
+ await msg('/say',owner);
+ check('say empty returns private usage only',sent.length===beforeSent+1&&sent.at(-1).chat_id===123&&sent.at(-1).text.includes('/say'));
+ await msg('/say '+ 'x'.repeat(4097),owner);
+ check('say overlong returns private usage only',sent.length===beforeSent+2&&sent.at(-1).chat_id===123);
+ const content='С Новым годом! 💜\nВторая строка.';
+ const before=sent.length;
+ await msg('/say '+content,owner);
+ check('say sends exact multiline text to family and private confirmation',sent.length===before+2&&sent[before].chat_id==='-1002290448910'&&sent[before].text===content&&!('reply_to_message_id' in sent[before])&&sent[before+1].chat_id===123&&sent[before+1].text.startsWith('✅'));
+ check('say never generates AI response',countCalls(':generateContent')===beforeAI);
+}
+// Replayed webhook cannot publish the same owner command twice.
+{
+ const j=journalFixture();
+ try{
+  const first=await j.req(301,'/say synthetic greeting'), again=await j.req(301,'/say synthetic greeting');
+  check('say duplicate webhook sends one broadcast and one confirmation',first.status===200&&again.status===200&&j.counts().sends===2&&j.claims()===1);
+ }finally{j.database.close();}
+}
 // Inspect the actual outbound prompt, not the model's canned mock answer.
 {
   async function systemFor(label, text, options) {
